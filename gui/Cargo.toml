@@ -1,0 +1,9 @@
+[package]
+name = "athen-gui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+athen-core = { path = "../core" }
+rune.workspace = true
+rune-kit.workspace = true

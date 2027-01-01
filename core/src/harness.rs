@@ -1,0 +1,100 @@
+//! The agent programs a session can run in. To add one, implement `Harness` and list it in
+//! `HARNESSES`.
+use crate::{Agent, Result};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::Command;
+
+pub trait Harness: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn models(&self) -> &'static [&'static str];
+    fn efforts(&self) -> &'static [&'static str];
+    /// The command for one turn: it starts the agent's session, or resumes it when
+    /// `agent.session_id` is set. The message is written to its standard input.
+    /// `dir` is a place for config files; `url` and `token` lead to the MCP server.
+    fn command(&self, agent: &Agent, dir: &Path, url: &str, token: &str) -> Result<Command>;
+    /// What one line of its output says.
+    fn parse(&self, line: &str) -> Vec<Event>;
+}
+
+pub enum Event {
+    /// The session's id, to resume it next time.
+    Session(String),
+    Text(String),
+    ToolCall(String),
+    ToolResult(String),
+    Error(String),
+}
+
+pub static HARNESSES: &[&dyn Harness] = &[&Claude];
+
+pub fn find(name: &str) -> Option<&'static dyn Harness> {
+    HARNESSES.iter().copied().find(|h| h.name() == name)
+}
+
+/// Claude Code, headless, in auto mode: it has all its tools, and its classifier checks the
+/// actions. Nobody is there to approve, so what the classifier blocks is refused.
+pub struct Claude;
+
+impl Harness for Claude {
+    fn name(&self) -> &'static str {
+        "claude"
+    }
+
+    fn models(&self) -> &'static [&'static str] {
+        &["sonnet", "opus", "haiku", "fable"]
+    }
+
+    fn efforts(&self) -> &'static [&'static str] {
+        &["low", "medium", "high", "xhigh", "max"]
+    }
+
+    fn command(&self, agent: &Agent, dir: &Path, url: &str, token: &str) -> Result<Command> {
+        let config = dir.join(format!("{}.mcp.json", agent.slug));
+        std::fs::write(&config, json!({"mcpServers": {"athen": {
+            "type": "http", "url": url, "alwaysLoad": true, "headers": {"Authorization": format!("Bearer {token}")}
+        }}}).to_string())?;
+        let mut cmd = Command::new("claude");
+        cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto"])
+            .args(["--allowedTools", "mcp__athen__query,mcp__athen__post", "--strict-mcp-config"])
+            // Claude Code's own messaging reaches the user's other sessions, not the team.
+            .args(["--disallowedTools", "SendMessage,ListAgents"])
+            .args(["--model", &agent.model, "--effort", &agent.effort])
+            .arg("--mcp-config").arg(config);
+        if let Some(id) = &agent.session_id {
+            cmd.args(["--resume", id]);
+        }
+        Ok(cmd)
+    }
+
+    fn parse(&self, line: &str) -> Vec<Event> {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
+        let blocks = v["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+        match v["type"].as_str() {
+            Some("system") if v["subtype"] == "init" => vec![Event::Session(plain(&v["session_id"]))],
+            Some("assistant") => blocks.iter().filter_map(|b| match b["type"].as_str() {
+                Some("text") => Some(Event::Text(plain(&b["text"]))),
+                Some("tool_use") => Some(Event::ToolCall(format!("{} {}", plain(&b["name"]), b["input"]))),
+                _ => None,
+            }).collect(),
+            Some("user") => blocks.iter().filter(|b| b["type"] == "tool_result")
+                .map(|b| Event::ToolResult(plain(&b["content"]))).collect(),
+            Some("result") if v["is_error"] == true => {
+                let why = if v["result"].is_string() { &v["result"] } else { &v["subtype"] };
+                vec![Event::Error(plain(why))]
+            }
+            _ => vec![],
+        }
+    }
+}
+
+/// The text of a JSON string, or of a list of text blocks.
+fn plain(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(list) => list.iter().map(|b| b["text"].as_str().unwrap_or("[not text]"))
+            .collect::<Vec<_>>().join("\n"),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}

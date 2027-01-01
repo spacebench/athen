@@ -1,0 +1,10 @@
+[package]
+name = "athen-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde_json = "1"
+tiny_http = "0.12"
+uuid = { version = "1", features = ["v4"] }
