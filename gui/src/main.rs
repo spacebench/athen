@@ -76,6 +76,8 @@ impl Project {
 struct State {
     handle: AppHandle<State>,
     project: Option<Project>,
+    /// Why agents cannot run on this computer, if so.
+    problem: String,
     /// The long tool entries shown in full.
     unfolded: HashSet<i64>,
     /// The agent whose reset waits for a confirmation.
@@ -202,6 +204,7 @@ fn start(s: &State, k: &Kit) -> El {
         .child(text("Choose the folder your agents will work in, or create a new one.")
             .font(k.ty.ui).color(k.c.text_muted))
         .child(Button::new("Open a folder").variant(ButtonVariant::Contrast).on_press(open).build(k).key("open"))
+        .child(text(s.problem.clone()).font(k.ty.ui).color(k.c.warning.fg).max_w(600.0).wrap())
         .child(text(s.notice.clone()).font(k.ty.small).color(k.c.danger.fg).max_w(600.0).wrap())
 }
 
@@ -230,7 +233,9 @@ fn agents(s: &State, project: &str, k: &Kit, dark: bool) -> El {
 }
 
 fn bus(s: &State, k: &Kit, dark: bool) -> El {
-    let status = if s.snap.paused {
+    let status = if !s.problem.is_empty() {
+        &s.problem
+    } else if s.snap.paused {
         "Paused: nobody is woken up"
     } else if s.snap.exhausted {
         "Too many wake-ups in a row: write a message to go on"
@@ -390,10 +395,16 @@ fn main() {
         ..AppSpec::new("Athen", (1180.0, 760.0), || unreachable!(), view)
     });
     let handle = app.handle();
+    let checked = app.handle();
+    std::thread::spawn(move || {
+        let problems: Vec<_> = harness::HARNESSES.iter().filter_map(|h| h.check().err()).collect();
+        checked.update(move |s, _| s.problem = problems.join(" "));
+    });
     app.init(move || {
         let mut state = State {
             handle,
             project: None,
+            problem: String::new(),
             unfolded: HashSet::new(),
             resetting: None,
             snap: Snapshot::default(),

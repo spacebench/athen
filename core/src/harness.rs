@@ -9,6 +9,8 @@ pub trait Harness: Send + Sync {
     fn name(&self) -> &'static str;
     fn models(&self) -> &'static [&'static str];
     fn efforts(&self) -> &'static [&'static str];
+    /// Whether it can work on this computer; if not, what the user must do.
+    fn check(&self) -> std::result::Result<(), String>;
     /// The command for one turn: it starts the agent's session, or resumes it when
     /// `agent.session_id` is set. The message is written to its standard input.
     /// `dir` is a place for config files; `url` and `token` lead to the MCP server.
@@ -33,6 +35,13 @@ pub fn find(name: &str) -> Option<&'static dyn Harness> {
     HARNESSES.iter().copied().find(|h| h.name() == name)
 }
 
+/// On Windows, run a program without opening a console window for it.
+pub(crate) fn hidden(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(cmd, 0x0800_0000);
+    cmd
+}
+
 /// Claude Code, headless, in auto mode: it has all its tools, and its classifier checks the
 /// actions. Nobody is there to approve, so what the classifier blocks is refused.
 pub struct Claude;
@@ -48,6 +57,18 @@ impl Harness for Claude {
 
     fn efforts(&self) -> &'static [&'static str] {
         &["low", "medium", "high", "xhigh", "max"]
+    }
+
+    fn check(&self) -> std::result::Result<(), String> {
+        let Ok(out) = hidden(Command::new("claude").args(["auth", "status"])).output() else {
+            return Err("Claude Code was not found. Install it from claude.com/claude-code, log in, then restart Athen.".into());
+        };
+        let status: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        match status["loggedIn"].as_bool() {
+            Some(true) => Ok(()),
+            Some(false) => Err("Claude Code is not logged in. Run \"claude\" in a terminal to log in, then restart Athen.".into()),
+            None => Err("Claude Code does not answer as expected. Run \"claude update\" in a terminal, then restart Athen.".into()),
+        }
     }
 
     fn command(&self, agent: &Agent, dir: &Path, url: &str, token: &str) -> Result<Command> {

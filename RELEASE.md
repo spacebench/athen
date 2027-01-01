@@ -10,4 +10,5 @@ Windows may warn that the program is unknown, because it is not signed: "More in
 "Run anyway".
 
 The agents run real Claude Code sessions, in auto mode, in the folder you chose: they use your
-account and can change files. If an agent does not answer, click it: errors are in its session.
+account and can change files. Athen tells you at the start if Claude Code is missing or not
+logged in. If an agent does not answer, click it: errors are in its session.

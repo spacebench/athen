@@ -232,9 +232,7 @@ impl Athen {
         let token = uuid::Uuid::new_v4().to_string();
         self.tokens.lock().unwrap().insert(token.clone(), agent.slug.clone());
         let mut command = harness.command(agent, &self.folder.join(".athen"), &self.url, &token)?;
-        #[cfg(windows)] // no console window for each turn
-        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-        let mut child = command
+        let mut child = harness::hidden(&mut command)
             .current_dir(&self.folder)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().map_err(|e| format!("cannot start {}: {e}", harness.name()))?;
