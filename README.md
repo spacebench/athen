@@ -20,8 +20,9 @@ Choose a folder, or create one: it becomes the project, and its database is crea
 add agents and write to them on the bus. Click an agent to see its private session; "Reset"
 clears its context, so that its next message starts from its starting prompt again.
 
-To give the program to someone, build it and send them the one file it makes,
-`target/release/athen` (`athen.exe` when built on Windows). They only need Claude Code:
+Ready-made programs are in the [releases](https://github.com/spacebench/athen/releases): they
+only need Claude Code. Pushing a tag such as `v0.1.0` builds and publishes one (`RELEASE.md`
+holds its notes). To build the program yourself, as `target/release/athen`:
 
 ```bash
 cargo build --release -p athen-gui
