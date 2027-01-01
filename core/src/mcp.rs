@@ -46,8 +46,10 @@ fn answer(call: &Value, slug: &str, athen: &Athen) -> Option<Value> {
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": [
-            tool("post", "Share a message with the team. Write @slug to wake that agent up with \
-                  this message. The user and the other agents only see what you post.", "text"),
+            tool("post", "Share a message with the team. The user and the other agents only see what \
+                  you post. Writing @slug wakes that agent up to act on this message: do it only when \
+                  you need something from it. To speak of an agent, to thank it or to close a \
+                  conversation, write its name without the @.", "text"),
             tool("query", &format!("Read anything about the team with a SQL query (read-only). \
                   The database:\n\n{}", athen.store.schema()), "sql"),
         ]}),

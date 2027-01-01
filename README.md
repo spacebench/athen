@@ -13,10 +13,19 @@ You need Rust and [Claude Code](https://claude.com/claude-code), logged in (`cla
 your `PATH`; on Windows, as `claude.exe`).
 
 ```bash
-cargo run -p athen-gui -- path/to/a/project/folder
+cargo run -p athen-gui
 ```
 
-Add agents, then write to them on the bus. Click an agent to see its private session.
+Choose a folder, or create one: it becomes the project, and its database is created in it. Then
+add agents and write to them on the bus. Click an agent to see its private session; "Reset"
+clears its context, so that its next message starts from its starting prompt again.
+
+To give the program to someone, build it and send them the one file it makes,
+`target/release/athen` (`athen.exe` when built on Windows). They only need Claude Code:
+
+```bash
+cargo build --release -p athen-gui
+```
 
 ## How it works
 
@@ -33,8 +42,10 @@ you ──post──▶ messages ──▶ deliveries ──dispatcher──▶ 
 3. The agent has two MCP tools: `post` (write on the bus, and tag others) and `query` (read the
    database with SQL).
 
-An agent does one turn at a time; different agents work in parallel. After 30 wake-ups without
-a message from you, the agents stop waking each other (`MAX_WAKEUPS`).
+An agent does one turn at a time; different agents work in parallel. 
+Two things keep agents from answering each other forever. The description of `post` tells them
+to tag only when they need something, and to thank or conclude without the @. And after 30
+wake-ups without a message from you, they stop waking each other (`MAX_WAKEUPS`).
 
 All agents work in the project folder. They have Claude Code's tools in auto mode: its
 classifier checks their actions, and what it blocks is refused. Two things are removed: your own

@@ -21,6 +21,7 @@ pub enum Event {
     /// The session's id, to resume it next time.
     Session(String),
     Text(String),
+    /// The tool's name, a space, and its arguments in JSON. Our own tools are `post` and `query`.
     ToolCall(String),
     ToolResult(String),
     Error(String),
@@ -74,7 +75,8 @@ impl Harness for Claude {
             Some("system") if v["subtype"] == "init" => vec![Event::Session(plain(&v["session_id"]))],
             Some("assistant") => blocks.iter().filter_map(|b| match b["type"].as_str() {
                 Some("text") => Some(Event::Text(plain(&b["text"]))),
-                Some("tool_use") => Some(Event::ToolCall(format!("{} {}", plain(&b["name"]), b["input"]))),
+                Some("tool_use") => Some(Event::ToolCall(format!("{} {}",
+                    plain(&b["name"]).trim_start_matches("mcp__athen__"), b["input"]))),
                 _ => None,
             }).collect(),
             Some("user") => blocks.iter().filter(|b| b["type"] == "tool_result")

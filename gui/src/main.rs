@@ -1,18 +1,21 @@
 //! The window: the agents on the left, the bus in the middle, and on the right the private
 //! session of the agent that is selected. It only calls `athen_core::Athen`.
 //!
-//! `athen-gui [folder]` opens the project in a folder, the current one by default.
+//! It starts by asking for a project folder; `athen folder` opens that one directly.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use athen_core::{Agent, Athen, BUS, Entry, Message, Result, USER, harness};
-use rune::{App, AppSpec, Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text};
-use rune_kit::{Button, ButtonVariant, Dialog, Field, Kit, Select, SelectAppearance, SelectState, TextArea, TextInput};
-use std::path::PathBuf;
+use rune::{App, AppHandle, AppSpec, Color, Cx, El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text};
+use rune_kit::{Button, ButtonVariant, Dialog, Field, Kit, Markdown, Select, SelectAppearance, SelectState, TextArea, TextInput};
+use std::collections::HashSet;
+use std::path::Path;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
-/// A tool's result can be very long: the session shows its beginning.
-const SHOWN: usize = 1500;
+/// What tools receive and answer can be long: the session shows the first lines, then on
+/// demand this many characters.
+const LINES: usize = 3;
+const SHOWN: usize = 20_000;
 
 /// What the window shows, read from the project each time something changes.
 #[derive(Default)]
@@ -40,10 +43,43 @@ impl Snapshot {
     }
 }
 
-struct State {
+/// The open project.
+struct Project {
+    name: String,
     athen: Arc<Athen>,
     selected: Arc<Mutex<Option<String>>>,
     refresh: Sender<()>,
+}
+
+impl Project {
+    /// Open the project of a folder, or create it, and keep the window's snapshot up to date.
+    fn open(folder: &Path, handle: AppHandle<State>) -> Result<Self> {
+        let (refresh, changed) = channel();
+        let ping = Mutex::new(refresh.clone());
+        let athen = Athen::open(folder, move || { let _ = ping.lock().unwrap().send(()); })?;
+        let selected = Arc::new(Mutex::new(None));
+        let (a, sel) = (athen.clone(), selected.clone());
+        std::thread::spawn(move || {
+            while changed.recv().is_ok() {
+                while changed.try_recv().is_ok() {} // several changes, one refresh
+                let slug = sel.lock().unwrap().clone();
+                if let Ok(snap) = Snapshot::read(&a, slug) {
+                    handle.update(move |s, _| s.snap = snap);
+                }
+            }
+        });
+        let name = std::path::absolute(folder)?.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into();
+        Ok(Self { name, athen, selected, refresh })
+    }
+}
+
+struct State {
+    handle: AppHandle<State>,
+    project: Option<Project>,
+    /// The long tool entries shown in full.
+    unfolded: HashSet<i64>,
+    /// The agent whose reset waits for a confirmation.
+    resetting: Option<String>,
     snap: Snapshot,
     draft: TextEdit,
     notice: String,
@@ -78,13 +114,37 @@ impl Form {
 }
 
 impl State {
+    fn open(&mut self, folder: &Path) {
+        match Project::open(folder, self.handle.clone()) {
+            Ok(project) => {
+                self.snap = Snapshot::read(&project.athen, None).unwrap_or_default();
+                self.project = Some(project);
+                self.notice.clear();
+            }
+            Err(e) => self.notice = format!("Cannot open {}: {e}", folder.display()),
+        }
+    }
+
     fn select(&mut self, slug: Option<String>) {
-        *self.selected.lock().unwrap() = slug;
-        let _ = self.refresh.send(());
+        let Some(project) = &self.project else { return };
+        self.resetting = None;
+        *project.selected.lock().unwrap() = slug;
+        let _ = project.refresh.send(());
+    }
+
+    /// The first press asks, the second one clears the agent's context.
+    fn reset(&mut self, slug: &str) {
+        let Some(project) = &self.project else { return };
+        if self.resetting.take().as_deref() != Some(slug) {
+            self.resetting = Some(slug.into());
+        } else if let Err(e) = project.athen.reset(slug) {
+            self.notice = e.to_string();
+        }
     }
 
     fn send(&mut self) {
-        match self.athen.post(BUS, USER, &self.draft.text) {
+        let Some(project) = &self.project else { return };
+        match project.athen.post(BUS, USER, &self.draft.text) {
             Ok(said) => {
                 self.notice = if said.contains('@') { said } else { format!("{said} Nobody is tagged: write @name to wake an agent.") };
                 self.draft = TextEdit::new("");
@@ -95,7 +155,7 @@ impl State {
     }
 
     fn add_agent(&mut self) {
-        let Some(form) = &mut self.form else { return };
+        let (Some(project), Some(form)) = (&self.project, &mut self.form) else { return };
         let agent = Agent {
             slug: form.slug.text.trim().trim_start_matches('@').to_lowercase(),
             harness: form.harness.name().into(),
@@ -104,7 +164,7 @@ impl State {
             prompt: form.prompt.text.trim().into(),
             ..Agent::default()
         };
-        match self.athen.add_agent(&agent) {
+        match project.athen.add_agent(&agent) {
             Ok(()) => self.form = None,
             Err(e) => form.error = Some(e.to_string()),
         }
@@ -114,12 +174,13 @@ impl State {
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let k = &Kit::neutral(dark);
+    let Some(project) = &s.project else { return start(s, k) };
     let mut layer = vec![];
     let mut body = row().w_full().h_full().fill(k.c.page)
-        .child(agents(s, k, dark).key("agents-pane"))
+        .child(agents(s, &project.name, k, dark).key("agents-pane"))
         .child(bus(s, k, dark).key("bus-pane"));
     if let Some((slug, entries)) = &s.snap.session {
-        body = body.child(session(slug, entries, k, dark).key("session-pane"));
+        body = body.child(session(s, slug, entries, k, dark).key("session-pane"));
     }
     if let Some(form) = &s.form {
         form_dialog(s, form, k, &mut layer);
@@ -127,7 +188,24 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     rune_kit::root(body, layer)
 }
 
-fn agents(s: &State, k: &Kit, dark: bool) -> El {
+/// The first screen: choose the project's folder.
+fn start(s: &State, k: &Kit) -> El {
+    let open = |_: &mut State, tx: &mut Tx| {
+        tx.open_folder(FileDialogOptions::default(), |s: &mut State, answer, _| match answer {
+            Ok(Some(folder)) => s.open(&folder),
+            Ok(None) => {}
+            Err(e) => s.notice = e.0,
+        });
+    };
+    col().w_full().h_full().center().gap(14.0).fill(k.c.page)
+        .child(text("Athen").font(rune::TextStyle::new(28.0, 560.0).lh(36.0)).color(k.c.text_base))
+        .child(text("Choose the folder your agents will work in, or create a new one.")
+            .font(k.ty.ui).color(k.c.text_muted))
+        .child(Button::new("Open a folder").variant(ButtonVariant::Contrast).on_press(open).build(k).key("open"))
+        .child(text(s.notice.clone()).font(k.ty.small).color(k.c.danger.fg).max_w(600.0).wrap())
+}
+
+fn agents(s: &State, project: &str, k: &Kit, dark: bool) -> El {
     let selected = s.snap.session.as_ref().map(|(slug, _)| slug.as_str());
     let mut list = col().key("agents").w_full().grow(1.0).min_h(0.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
     for a in &s.snap.agents {
@@ -145,7 +223,7 @@ fn agents(s: &State, k: &Kit, dark: bool) -> El {
             .on_press(move |s: &mut State| s.select((!on).then(|| slug.clone()))));
     }
     col().w(220.0).h_full().padding(12.0).gap(10.0).fill(k.c.layer_01)
-        .child(text("Agents").font(k.ty.body_medium).color(k.c.text_base))
+        .child(text(project).font(k.ty.body_medium).color(k.c.text_base).truncate())
         .child(list)
         .child(Button::new("Add an agent").variant(ButtonVariant::Neutral)
             .on_press(|s: &mut State| s.form = Some(Form::new(harness::HARNESSES[0]))).build(k).key("add-agent"))
@@ -165,7 +243,7 @@ fn bus(s: &State, k: &Kit, dark: bool) -> El {
         .child(text(status).font(k.ty.small).color(k.c.warning.fg).grow(1.0).truncate())
         .child(Button::new(if pause { "Resume" } else { "Pause" })
             .variant(if pause { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
-            .on_press(move |s: &mut State| s.athen.set_paused(!pause)).build(k).key("pause"));
+            .on_press(move |s: &mut State| if let Some(p) = &s.project { p.athen.set_paused(!pause) }).build(k).key("pause"));
 
     let mut list = col().key("messages").w_full().grow(1.0).min_h(0.0).gap(16.0).scroll(ScrollSpec::stick_bottom());
     if s.snap.messages.is_empty() {
@@ -178,7 +256,7 @@ fn bus(s: &State, k: &Kit, dark: bool) -> El {
             .child(row().gap(8.0).items_center()
                 .child(text(format!("@{}", m.sender)).font(k.ty.ui_medium).color(hue(&m.sender, dark)))
                 .child(text(format!("{} · {time} UTC", m.id)).font(k.ty.small).color(k.c.text_faint)))
-            .child(text(m.text.clone()).font(k.ty.ui).color(k.c.text_base).w_full().wrap_anywhere().selectable(true)));
+            .child(Markdown::new(m.text.clone()).hard_breaks(true).build(k).w_full()));
     }
 
     let composer = row().w_full().gap(8.0).items_end()
@@ -194,35 +272,64 @@ fn bus(s: &State, k: &Kit, dark: bool) -> El {
         .child(composer)
 }
 
-fn session(slug: &str, entries: &[Entry], k: &Kit, dark: bool) -> El {
+fn session(s: &State, slug: &str, entries: &[Entry], k: &Kit, dark: bool) -> El {
+    let (asked, working) = (s.resetting.as_deref() == Some(slug), s.snap.agents.iter().any(|a| a.slug == slug && a.working));
+    let name = slug.to_string();
+    let reset = Button::new(if asked { "Clear its context?" } else { "Reset" })
+        .variant(if asked { ButtonVariant::Danger } else { ButtonVariant::Ghost }).disabled(working || entries.is_empty())
+        .on_press(move |s: &mut State| s.reset(&name)).build(k).key("reset");
     let header = row().w_full().items_center().gap(8.0)
         .child(text(format!("Session of @{slug}")).font(k.ty.body_medium).color(hue(slug, dark)).grow(1.0).truncate())
+        .child(reset)
         .child(Button::new("Close").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.select(None)).build(k));
     let mut list = col().key(format!("session-{slug}")).w_full().grow(1.0).min_h(0.0).gap(10.0)
         .scroll(ScrollSpec::stick_bottom());
     if entries.is_empty() {
-        list = list.child(text("Nothing yet: this agent starts when it is first tagged.")
+        list = list.child(text("Nothing yet: this agent starts when it is tagged.")
             .font(k.ty.ui).color(k.c.text_muted).wrap());
     }
     for e in entries {
-        let (label, color, font) = match e.kind.as_str() {
-            "input" => ("Received", k.c.text_base, k.ty.ui),
-            "text" => ("Said to itself", k.c.text_base, k.ty.ui),
-            "tool_call" => ("Tool", k.c.text_muted, k.ty.mono),
-            "tool_result" => ("Result", k.c.text_muted, k.ty.mono),
-            _ => ("Error", k.c.danger.fg, k.ty.ui),
-        };
-        let mut shown = e.text.clone();
-        if shown.len() > SHOWN {
-            shown.truncate(shown.floor_char_boundary(SHOWN));
-            shown.push('…');
-        }
-        list = list.child(col().key(format!("entry-{}", e.id)).w_full().padding(10.0).gap(2.0).radius(6.0)
-            .fill(if e.kind == "input" { k.c.layer_03 } else { k.c.layer_02 })
-            .child(text(label).font(k.ty.small_medium).color(k.c.text_faint))
-            .child(text(shown).font(font).color(color).w_full().wrap_anywhere().selectable(true)));
+        list = list.child(entry(e, s.unfolded.contains(&e.id), k).key(format!("entry-{}", e.id)).w_full());
     }
     col().w(400.0).h_full().padding(16.0).gap(12.0).fill(k.c.layer_01).child(header).child(list)
+}
+
+/// One thing in a session: what the agent received and what it posted stand out, its own words
+/// are plain text, and its tools are small.
+fn entry(e: &Entry, unfolded: bool, k: &Kit) -> El {
+    let words = |source: &str| Markdown::new(source).hard_breaks(true).build(k).w_full();
+    let card = |label: &str, color: Color| col().padding(10.0).gap(4.0).radius(6.0).fill(k.c.layer_03)
+        .child(text(label).font(k.ty.small_medium).color(color));
+    match e.kind.as_str() {
+        "input" => card("Woken up with", k.c.text_muted).child(words(&e.text)),
+        "text" => words(&e.text).px(10.0),
+        "tool_call" => match e.tool() {
+            ("post", message) => card("Posted on the bus", k.c.text_accent).child(words(&message)),
+            (name, args) => col().px(10.0).gap(2.0)
+                .child(text(name).font(k.ty.small_medium).color(k.c.text_muted))
+                .child(long(e.id, &args, unfolded, k)),
+        },
+        "tool_result" => col().pl(22.0).pr(10.0).child(long(e.id, &e.text, unfolded, k)),
+        _ => card("Error", k.c.danger.fg).child(words(&e.text)),
+    }
+}
+
+/// A text from a tool: its first lines, and a button for the rest.
+fn long(id: i64, source: &str, unfolded: bool, k: &Kit) -> El {
+    let source = source.trim_end();
+    let end = source.floor_char_boundary(if unfolded { SHOWN } else { 60 * LINES });
+    let lines = if unfolded { usize::MAX } else { LINES };
+    let shown = source[..end].lines().take(lines).collect::<Vec<_>>().join("\n");
+    let cut = shown.len() < source.len();
+    let body = text(if cut { shown + "…" } else { shown }).font(k.ty.mono).color(k.c.text_faint)
+        .w_full().wrap_anywhere().selectable(true);
+    let mut all = col().w_full().gap(2.0).child(body);
+    if cut || unfolded {
+        all = all.child(text(if unfolded { "Show less" } else { "Show more" }).key("fold").role("button").focusable(true)
+            .font(k.ty.small).color(k.c.text_accent)
+            .on_press(move |s: &mut State| if !s.unfolded.remove(&id) { s.unfolded.insert(id); }));
+    }
+    all
 }
 
 fn form_dialog(s: &State, form: &Form, k: &Kit, layer: &mut Vec<El>) {
@@ -270,48 +377,36 @@ fn hue(slug: &str, dark: bool) -> Color {
 }
 
 fn main() {
-    let folder = rune::extra_args().first().map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let (refresh, changed) = channel();
-    let ping = Mutex::new(refresh.clone());
-    let athen = match Athen::open(&folder, move || { let _ = ping.lock().unwrap().send(()); }) {
-        Ok(athen) => athen,
-        Err(e) => {
-            eprintln!("cannot open {}: {e}", folder.display());
-            std::process::exit(1);
-        }
-    };
-    let selected = Arc::new(Mutex::new(None));
-
     let app = App::new(AppSpec::<State> {
         min_size: Some((760.0, 420.0)),
         scenes: &[
             ("session", |s| {
                 let slug = s.snap.agents.first().map(|a| a.slug.clone());
-                s.snap = Snapshot::read(&s.athen, slug).unwrap_or_default();
+                let Some(project) = &s.project else { return };
+                s.snap = Snapshot::read(&project.athen, slug).unwrap_or_default();
             }),
             ("new-agent", |s| s.form = Some(Form::new(harness::HARNESSES[0]))),
         ],
         ..AppSpec::new("Athen", (1180.0, 760.0), || unreachable!(), view)
     });
     let handle = app.handle();
-    let (a, sel) = (athen.clone(), selected.clone());
-    std::thread::spawn(move || {
-        while changed.recv().is_ok() {
-            while changed.try_recv().is_ok() {} // several changes, one refresh
-            let slug = sel.lock().unwrap().clone();
-            if let Ok(snap) = Snapshot::read(&a, slug) {
-                handle.update(move |s, _| s.snap = snap);
-            }
+    app.init(move || {
+        let mut state = State {
+            handle,
+            project: None,
+            unfolded: HashSet::new(),
+            resetting: None,
+            snap: Snapshot::default(),
+            draft: TextEdit::new(""),
+            notice: String::new(),
+            form: None,
+            menus: Default::default(),
+        };
+        if let Some(folder) = rune::extra_args().first() {
+            state.open(Path::new(folder));
         }
-    });
-    app.init(move || State {
-        snap: Snapshot::read(&athen, None).unwrap_or_default(),
-        athen, selected, refresh,
-        draft: TextEdit::new(""),
-        notice: String::new(),
-        form: None,
-        menus: Default::default(),
+        state
     })
-    .on_quit(|s, _| s.athen.close())
+    .on_quit(|s, _| if let Some(p) = &s.project { p.athen.close() })
     .run();
 }

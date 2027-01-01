@@ -15,6 +15,9 @@ pub trait Store: Send + Sync {
     fn agents(&self) -> Result<Vec<Agent>>;
     fn set_session(&self, slug: &str, session_id: &str) -> Result<()>;
 
+    /// Forget an agent's session, unless it is working; says whether it was done.
+    fn reset(&self, slug: &str) -> Result<bool>;
+
     /// Add a message to a bus, with one pending delivery per recipient.
     fn post(&self, bus: i64, sender: &str, text: &str, recipients: &[String]) -> Result<i64>;
     fn messages(&self, bus: i64) -> Result<Vec<Message>>;
@@ -39,7 +42,7 @@ CREATE TABLE IF NOT EXISTS agents (
   model TEXT NOT NULL,
   effort TEXT NOT NULL,
   prompt TEXT NOT NULL,
-  session_id TEXT               -- NULL until the agent is first tagged
+  session_id TEXT               -- NULL until the agent is tagged
 );
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY,
@@ -153,6 +156,18 @@ impl Store for Sqlite {
     fn set_session(&self, slug: &str, session_id: &str) -> Result<()> {
         self.db().execute("UPDATE agents SET session_id = ? WHERE slug = ?", [session_id, slug])?;
         Ok(())
+    }
+
+    fn reset(&self, slug: &str) -> Result<bool> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let done = tx.execute("UPDATE agents SET session_id = NULL WHERE slug = ?1 AND NOT EXISTS
+            (SELECT 1 FROM deliveries WHERE agent = ?1 AND status = 'running')", [slug])? > 0;
+        if done {
+            tx.execute("DELETE FROM session_events WHERE agent = ?", [slug])?;
+        }
+        tx.commit()?;
+        Ok(done)
     }
 
     fn post(&self, bus: i64, sender: &str, text: &str, recipients: &[String]) -> Result<i64> {

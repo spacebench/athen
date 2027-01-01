@@ -53,6 +53,20 @@ pub struct Entry {
     pub text: String,
 }
 
+impl Entry {
+    /// For a tool call: the tool's name, and the values it was given.
+    pub fn tool(&self) -> (&str, String) {
+        let (name, json) = self.text.split_once(' ').unwrap_or((&self.text, ""));
+        let args = match serde_json::from_str(json) {
+            Ok(serde_json::Value::Object(args)) => args.values()
+                .map(|v| v.as_str().map_or_else(|| v.to_string(), String::from))
+                .collect::<Vec<_>>().join("\n"),
+            _ => json.into(),
+        };
+        (name, args)
+    }
+}
+
 pub struct Athen {
     store: Box<dyn Store>,
     /// The project folder, where every agent works.
@@ -125,6 +139,16 @@ impl Athen {
     /// An agent's private session.
     pub fn session(&self, slug: &str) -> Result<Vec<Entry>> {
         self.store.entries(slug)
+    }
+
+    /// Clear an agent's context: its next message starts a new session, with its name and its
+    /// starting prompt again. The bus does not change.
+    pub fn reset(&self, slug: &str) -> Result<()> {
+        if !self.store.reset(slug)? {
+            return Err(format!("@{slug} is working: wait for the end of its turn").into());
+        }
+        (self.on_change)();
+        Ok(())
     }
 
     /// Put a message on a bus and wake up the agents it tags. Says what it did.
@@ -317,6 +341,22 @@ mod tests {
         assert_eq!(s.claim().unwrap().unwrap().1.len(), 2);
         assert_eq!(s.wakeups_since_user().unwrap(), 2);
         assert_eq!(s.recover().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_reset_forgets_the_session_but_not_the_messages() {
+        let s = store("reset");
+        s.post(BUS, USER, "one", &["louis".into()]).unwrap();
+        s.claim().unwrap();
+        s.set_session("louis", "x").unwrap();
+        s.add_entry("louis", "text", "hello").unwrap();
+        s.add_entry("marie", "text", "hello").unwrap();
+        assert!(!s.reset("louis").unwrap(), "louis is working");
+        s.finish("louis", true).unwrap();
+        assert!(s.reset("louis").unwrap());
+        assert!(s.agents().unwrap()[0].session_id.is_none());
+        assert!(s.entries("louis").unwrap().is_empty());
+        assert_eq!((s.entries("marie").unwrap().len(), s.messages(BUS).unwrap().len()), (1, 1));
     }
 
     #[test]

@@ -3,7 +3,11 @@ name = "athen-gui"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "athen"
+path = "src/main.rs"
+
 [dependencies]
 athen-core = { path = "../core" }
 rune.workspace = true
-rune-kit.workspace = true
+rune-kit = { workspace = true, features = ["markdown"] }
