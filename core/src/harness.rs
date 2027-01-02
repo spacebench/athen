@@ -4,7 +4,7 @@ use crate::acp::{Acp, Safe};
 use crate::keys::write_private;
 use crate::mcp::TOOLS;
 use crate::{Result, Session};
-use athen_api::AUTO;
+use athen_api::{AUTO, Tokens};
 pub use athen_api::{Choice, Choices, Problem};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -55,6 +55,11 @@ pub enum Event {
     ToolResult(String),
     /// Something it asked to do and that Athen refused, as in `ToolCall`.
     Refused(String),
+    /// The tokens of this turn; or if `whole`, of the session since it began.
+    Used {
+        tokens: Tokens,
+        whole: bool,
+    },
     /// The program summarized the session to make room; what it says about it.
     Compacted(String),
 }
@@ -253,7 +258,20 @@ impl Harness for Claude {
                         }
                     }
                 }
-                Some("result") => result = Some(v),
+                Some("result") => {
+                    // `usage` forgets the subagents. This one has everything, for the whole session.
+                    let mut tokens = Tokens::default();
+                    for model in v["modelUsage"].as_object().into_iter().flat_map(|m| m.values()) {
+                        let n = |name: &str| model[name].as_i64().unwrap_or_default();
+                        tokens.read += n("inputTokens") + n("cacheCreationInputTokens");
+                        tokens.cached += n("cacheReadInputTokens");
+                        tokens.written += n("outputTokens");
+                    }
+                    if tokens != Tokens::default() {
+                        emit(Event::Used { tokens, whole: true })?;
+                    }
+                    result = Some(v);
+                }
                 _ => {}
             }
         }

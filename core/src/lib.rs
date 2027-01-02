@@ -186,6 +186,7 @@ impl Athen {
             agents: self.agents()?,
             channels: self.channels()?,
             heartbeats: self.store.heartbeats()?,
+            usage: self.store.usage()?,
             working: self.working()?,
             paused: self.paused(),
             present: self.store.present(&look.channel)?,
@@ -492,7 +493,7 @@ impl Athen {
             String::from_utf8_lossy(&bytes).into_owned()
         });
 
-        let mut started = false;
+        let (mut started, mut session_id) = (false, String::new());
         let over = || {
             let mut running = self.running.lock().unwrap();
             running.get_mut(&pass.key).is_none_or(|r| matches!(r.child.try_wait(), Ok(Some(_)) | Err(_)))
@@ -503,9 +504,14 @@ impl Athen {
                 // Claude can say it again after a compaction: only the first one is the start.
                 Event::Session(id) if !started => {
                     started = true;
-                    return self.store.set_session(session, &id);
+                    self.store.set_session(session, &id)?;
+                    session_id = id;
+                    return Ok(());
                 }
                 Event::Session(_) => return Ok(()),
+                Event::Used { tokens, whole } => {
+                    return self.store.add_usage(session, &session_id, tokens, whole);
+                }
                 Event::Compacted(t) => {
                     self.store.refresh(session, "compacted")?;
                     ("compacted", t)

@@ -1,6 +1,7 @@
 //! When the server is in this program: `athen serve`, or a folder opened in the window.
 use crate::State;
 use crate::link::Link;
+use crate::trust;
 use athen_core::Athen;
 use rune::{FileDialogOptions, Tx};
 use std::io::IsTerminal;
@@ -50,10 +51,27 @@ pub fn choose_folder(_: &mut State, tx: &mut Tx) {
 }
 
 impl State {
-    /// Start a server in this program for the project of a folder, and connect to it.
+    /// Open the project of a folder, if the user trusts it.
     pub fn open(&mut self, folder: &Path) {
+        self.notice.clear();
+        if trust::has(folder) {
+            self.start(folder);
+        } else {
+            self.doubtful = Some(folder.into());
+        }
+    }
+
+    pub fn trust(&mut self) {
+        if let Some(folder) = self.doubtful.take() {
+            self.start(&folder);
+        }
+    }
+
+    /// Start a server in this program for the project of a folder, and connect to it.
+    fn start(&mut self, folder: &Path) {
         match Athen::open(folder, 0) {
             Ok(athen) => {
+                trust::keep(folder);
                 athen.check_programs();
                 let link = Link { address: athen.address().into(), key: athen.window_key().into() };
                 // Closed from a terminal or by the system, and not from its window.

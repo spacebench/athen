@@ -14,7 +14,7 @@ An MCP tool does what its arguments say: no default that depends on the context.
 
 Test the mechanics with the fake agent (`core/src/fake.rs`), which starts a real program and costs nothing. Then try them with real Claude agents, in an empty folder with made-up data. How agents behave is judged in real use, not in made-up tests. Use the other programs only to test their own harness.
 
-An interface always runs next to its server, on the same machine, and never asks for a key: the window does not connect to another machine. It only uses the API. The address and the key can be looked up, for other programs, and are never the user's concern.
+The server is only the engine and its API. An interface is a client: it only uses the API, never `core`. Opening a folder must stay one click, with no server or key to think about.
 
 Security is a priority: read the "Security" part of the README before changing `keys.rs`, `server.rs` or `link.rs`, keep the tests that attack them, and never write a key in a log, an error or the database. Run `cargo audit` when dependencies change.
 

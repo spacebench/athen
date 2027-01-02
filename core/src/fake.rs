@@ -4,7 +4,7 @@
 //! The program is this test binary itself, started again for the single test `play`.
 use crate::harness::{Claude, Event, Harness, Turn};
 use crate::{Agent, Athen, GENERAL, Look, Result, USER, View, new_epoch};
-use athen_api::{Choices, Problem};
+use athen_api::{Choices, Problem, Tokens};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,8 @@ impl Harness for Fake {
     fn command(&self, turn: &Turn) -> Result<Command> {
         let mut cmd = again("fake::play");
         cmd.env("FAKE_URL", turn.url).env("FAKE_KEY", turn.token);
+        let turns = std::fs::read_to_string(turn.folder.join(&turn.session.agent.slug)).unwrap_or_default();
+        cmd.env("FAKE_TURNS", turns);
         cmd.env("FAKE_SESSION", turn.session.id.as_deref().unwrap_or_default());
         Ok(cmd)
     }
@@ -96,7 +98,10 @@ fn play() {
             (other, _) => text(other),
         }
     }
-    say(json!({"type": "result", "is_error": false, "result": "ok"}));
+    // As Claude Code: the tokens since the session began. Here, each turn has 10, 100 and 1.
+    let turns = var("FAKE_TURNS").and_then(|n| n.parse().ok()).unwrap_or(1);
+    say(json!({"type": "result", "is_error": false, "result": "ok", "modelUsage": {"fake": {"inputTokens": 4 * turns,
+        "cacheCreationInputTokens": 6 * turns, "cacheReadInputTokens": 100 * turns, "outputTokens": turns}}}));
     std::process::exit(0);
 }
 
@@ -245,6 +250,29 @@ fn closing_ends_every_command_and_an_interrupted_message_comes_back() {
     assert!(!lives(&old) && !lives(&new));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(a.store.recover().unwrap(), 1, "her message waits for the next time");
+}
+
+#[test]
+fn the_tokens_of_each_turn_are_counted_once() {
+    let (folder, a) = team();
+    for (turns, text) in [("1", "@louis hello"), ("2", "@louis again"), ("4", "@louis and one that was missed")] {
+        std::fs::write(folder.join("louis"), turns).unwrap();
+        a.post(GENERAL, USER, text).unwrap();
+        rest(&a);
+    }
+    a.post(GENERAL, USER, "@marie hello").unwrap();
+    rest(&a);
+    let usage = see(&a).usage;
+    let (one, four) = (Tokens { read: 10, cached: 100, written: 1 }, Tokens { read: 40, cached: 400, written: 4 });
+    assert_eq!(
+        usage.iter().map(|u| (u.agent.as_str(), u.total)).collect::<Vec<_>>(),
+        [("louis", four), ("marie", one)]
+    );
+    assert!(usage.iter().all(|u| u.today == u.total && u.week == u.total));
+    std::fs::write(folder.join("louis"), "1").unwrap(); // it counts from the beginning again
+    a.post(GENERAL, USER, "@louis hello").unwrap();
+    rest(&a);
+    assert_eq!(see(&a).usage[0].total.cached, 500);
 }
 
 #[test]

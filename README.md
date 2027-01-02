@@ -27,6 +27,7 @@ Choose a folder, or create one: it becomes the project, and its database is crea
 
 - On the left are the channels. At the top of a channel are the agents that have a session there: click one to see it. "Stop" ends what it is doing, with the commands it started; "Reset" clears the session, so that it starts from its starting prompt again.
 - "Agents", at the bottom left, has the starting prompt and the settings of each agent.
+- "Usage" has the tokens that each agent used: today, in the last 7 days, and in total.
 - When an agent fails, for example because its login or its credit has ended, it is written in red under the message that woke it up.
 
 Ready-made programs are in the [releases](https://github.com/spacebench/athen/releases): they only need one of the agent programs. Pushing a tag such as `v0.1.0` builds and publishes one (`RELEASE.md` holds its notes). To build the program yourself, as `target/release/athen`, run `cargo build --release -p athen-gui`.
@@ -51,6 +52,8 @@ It uses the port 4242, and a key that stays the same: it is shown the first time
 - **Each turn of an agent has its own key**, which says who it is and in which channel, and ends with the turn.
 - **The server** refuses the requests of other web sites and answers one wrong key a second. It only listens to its own machine.
 - **The files** in `.athen/` can only be read by your user of the computer, and are kept out of Git.
+
+- **A folder that is not empty** is opened only once you said that you trust it: its files can give instructions to the agents, and make their programs run commands. The list of trusted folders is in your settings (`~/.config/athen/trusted.json`, or `%APPDATA%\athen\trusted.json` on Windows), not in the project. `athen serve` does not ask: the command is the answer.
 
 What Athen does not protect: agents run as you. They have a shell, and can do what your user can on that machine. For real isolation, give Athen its own machine or its own user.
 
@@ -102,6 +105,7 @@ Everything is kept in `.athen/` in the project folder.
 | `core/src/acp.rs` | every program that speaks the Agent Client Protocol: one entry in the list each |
 | `core/src/processes.rs` | starts the agent programs, and stops all that they started |
 | `core/src/fake.rs` | an agent that costs nothing, for the tests |
+| `gui/src/trust.rs` | the folders that the user trusts |
 | `core/src/cron.rs` | the cron notation of the heartbeats |
 | `core/src/mcp.rs` | the tools of the agents |
 | `gui/src/main.rs` | the window, made with [Rune](https://github.com/anomalyco/rune) |

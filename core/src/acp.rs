@@ -6,7 +6,7 @@
 use crate::Result;
 use crate::harness::{Choice, Choices, Event, Harness, Problem, Turn, hidden};
 use crate::mcp::TOOLS;
-use athen_api::AUTO;
+use athen_api::{AUTO, Tokens};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Lines, Read, Write};
@@ -167,6 +167,9 @@ impl Harness for Acp {
             &mut |message| log.hear(message),
         )?;
         log.flush()?;
+        if let Some(tokens) = tokens(&end["usage"]) {
+            (log.emit)(Event::Used { tokens, whole: false })?;
+        }
         match end["stopReason"].as_str() {
             Some("end_turn") => Ok(true),
             why => Err(format!("{} stopped: {}", self.name, why.unwrap_or("no reason given")).into()),
@@ -353,6 +356,13 @@ fn own_tool(call: &Value) -> Option<(&'static str, &Value)> {
     })
 }
 
+/// Some programs count what comes from the cache in `inputTokens`, others do not: the total tells.
+fn tokens(usage: &Value) -> Option<Tokens> {
+    let n = |name: &str| usage[name].as_i64().unwrap_or_default();
+    let (total, cached, written) = (usage["totalTokens"].as_i64()?, n("cachedReadTokens"), n("outputTokens"));
+    Some(Tokens { read: (total - cached - written).max(0), cached, written })
+}
+
 fn option<'a>(session: &'a Value, category: &str) -> Option<&'a Value> {
     list(&session["configOptions"]).iter().find(|o| o["category"] == category)
 }
@@ -420,6 +430,17 @@ mod tests {
             assert_eq!(answer, "n");
             assert!(seen.last().unwrap().starts_with("refused"), "{seen:?}");
         }
+    }
+
+    #[test]
+    fn counts_tokens_the_same_way_for_all() {
+        // As Antigravity and Vibe said them.
+        let antigravity = json!({"inputTokens": 2302, "outputTokens": 19, "cachedReadTokens": 10144,
+            "thoughtTokens": 17, "totalTokens": 12465});
+        assert_eq!(tokens(&antigravity), Some(Tokens { read: 2302, cached: 10144, written: 19 }));
+        let vibe = json!({"totalTokens": 10112, "inputTokens": 10088, "outputTokens": 24, "cachedReadTokens": 9728});
+        assert_eq!(tokens(&vibe), Some(Tokens { read: 360, cached: 9728, written: 24 }));
+        assert_eq!(tokens(&Value::Null), None);
     }
 
     /// The messages that its adapter sends, as recorded in its own tests.

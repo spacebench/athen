@@ -37,6 +37,24 @@ pub struct Message {
     pub heartbeat: i64,
 }
 
+/// Tokens read for the first time, read again from the cache (mostly the session itself), and written.
+#[derive(Clone, Copy, Default, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Tokens {
+    pub read: i64,
+    pub cached: i64,
+    pub written: i64,
+}
+
+/// What an agent used, in all its sessions.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Usage {
+    pub agent: String,
+    pub today: Tokens,
+    /// Today and the six days before.
+    pub week: Tokens,
+    pub total: Tokens,
+}
+
 /// An agent that was woken up by a message and did not finish.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Failure {
@@ -126,6 +144,8 @@ pub struct View {
     pub agents: Vec<Agent>,
     pub channels: Vec<String>,
     pub heartbeats: Vec<Heartbeat>,
+    /// Only the agents whose program said something about it.
+    pub usage: Vec<Usage>,
     /// The sessions at work: agent and channel.
     pub working: Vec<(String, String)>,
     pub paused: bool,

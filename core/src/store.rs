@@ -1,6 +1,6 @@
 //! Where everything is kept. All the SQL of the project is in this file: to support another
 //! database (PostgreSQL...), implement `Store` for it.
-use crate::{Agent, Entry, Failure, Heartbeat, Message, Result, Session};
+use crate::{Agent, Entry, Failure, Heartbeat, Message, Result, Session, Tokens, Usage};
 use rusqlite::{Connection, OpenFlags, limits::Limit, params, types::ValueRef};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -28,6 +28,10 @@ pub trait Store: Send + Sync {
     /// False if there is none with this id.
     fn stop_heartbeat(&self, id: i64) -> Result<bool>;
     fn heartbeats(&self) -> Result<Vec<Heartbeat>>;
+    /// Count the tokens of a turn. If `whole`, they are those of its session since it began, and only what is
+    /// new is counted.
+    fn add_usage(&self, s: &Session, id: &str, tokens: Tokens, whole: bool) -> Result<()>;
+    fn usage(&self) -> Result<Vec<Usage>>;
     /// The local time of this minute, counted since 1970: minute, hour, day, month, day of the week.
     fn local_time(&self, minute: u64) -> Result<[u32; 5]>;
 
@@ -98,6 +102,16 @@ CREATE TABLE IF NOT EXISTS sessions ( -- each agent has one session per channel
   session_id TEXT NOT NULL,
   refresh TEXT NOT NULL DEFAULT '', -- why it must get its profile again: 'compacted', or nothing
   PRIMARY KEY (agent, channel)
+);
+CREATE TABLE IF NOT EXISTS usage ( -- the tokens of each turn
+  id INTEGER PRIMARY KEY,
+  agent TEXT NOT NULL REFERENCES agents(slug),
+  channel TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  read INTEGER NOT NULL,        -- for the first time
+  cached INTEGER NOT NULL,      -- read again, from the cache
+  written INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS session_events ( -- what happens inside each session
   id INTEGER PRIMARY KEY,
@@ -184,6 +198,12 @@ fn agent(r: &rusqlite::Row) -> rusqlite::Result<Agent> {
         compaction: r.get(4)?,
         prompt: r.get(5)?,
     })
+}
+
+/// Three sums, from this column. SQLite gives them as decimal numbers.
+fn tokens_at(r: &rusqlite::Row, first: usize) -> rusqlite::Result<Tokens> {
+    let n = |i: usize| r.get::<_, f64>(first + i).map(|n| n as i64);
+    Ok(Tokens { read: n(0)?, cached: n(1)?, written: n(2)? })
 }
 
 fn message(r: &rusqlite::Row) -> rusqlite::Result<Message> {
@@ -307,6 +327,46 @@ impl Store for Sqlite {
             Ok(Heartbeat { id: r.get(0)?, channel: r.get(1)?, sender: r.get(2)?, cron: r.get(3)?, text: r.get(4)? })
         };
         Ok(stmt.query_map([], heartbeat)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn add_usage(&self, s: &Session, id: &str, tokens: Tokens, whole: bool) -> Result<()> {
+        let mut new = tokens;
+        let db = self.db();
+        if whole {
+            let had = db.query_row(
+                "SELECT total(read), total(cached), total(written) FROM usage WHERE agent = ? AND session_id = ?",
+                [&s.agent.slug, id],
+                |r| tokens_at(r, 0),
+            )?;
+            // Smaller than before: its program began to count again.
+            if tokens.read >= had.read && tokens.cached >= had.cached && tokens.written >= had.written {
+                new.read -= had.read;
+                new.cached -= had.cached;
+                new.written -= had.written;
+            }
+        }
+        db.execute(
+            "INSERT INTO usage (agent, channel, session_id, read, cached, written) VALUES (?, ?, ?, ?, ?, ?)",
+            params![s.agent.slug, s.channel, id, new.read, new.cached, new.written],
+        )?;
+        Ok(())
+    }
+
+    fn usage(&self) -> Result<Vec<Usage>> {
+        let since = |days: &str| {
+            let day = format!("date(created_at, 'localtime') >= date('now', 'localtime', '{days}')");
+            ["read", "cached", "written"].map(|c| format!("total({c}) FILTER (WHERE {day})")).join(", ")
+        };
+        let db = self.db();
+        let mut stmt = db.prepare(&format!(
+            "SELECT agent, {}, {}, total(read), total(cached), total(written) FROM usage GROUP BY agent",
+            since("0 days"),
+            since("-6 days")
+        ))?;
+        let usage = |r: &rusqlite::Row| {
+            Ok(Usage { agent: r.get(0)?, today: tokens_at(r, 1)?, week: tokens_at(r, 4)?, total: tokens_at(r, 7)? })
+        };
+        Ok(stmt.query_map([], usage)?.collect::<rusqlite::Result<_>>()?)
     }
 
     fn local_time(&self, minute: u64) -> Result<[u32; 5]> {

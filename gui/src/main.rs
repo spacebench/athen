@@ -11,8 +11,11 @@
 
 mod link;
 mod server;
+mod trust;
 
-use athen_api::{AUTO, Action, Agent, Choice, Choices, Entry, Failure, GENERAL, Heartbeat, Look, Problem, View};
+use athen_api::{
+    AUTO, Action, Agent, Choice, Choices, Entry, Failure, GENERAL, Heartbeat, Look, Problem, Tokens, Usage, View,
+};
 use link::Link;
 use rune::{
     App, AppHandle, AppSpec, Color, Cx, El, PopupMenuRequest, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text,
@@ -75,6 +78,10 @@ struct State {
     project: Option<Project>,
     /// The page of the agents is open, on one of them; if not, a channel is.
     team: Option<String>,
+    /// The page of the tokens is open.
+    usage: bool,
+    /// The folder that the user wants to open, and that is not trusted yet.
+    doubtful: Option<std::path::PathBuf>,
     /// How many messages and entries are asked at most.
     parts: [i64; 2],
     /// Stops the server that is in this program, if there is one.
@@ -207,6 +214,7 @@ impl State {
 
     fn enter(&mut self, channel: String) {
         self.team = None;
+        self.usage = false;
         self.form = None;
         self.heartbeats = None;
         self.parts = [PART; 2];
@@ -226,9 +234,16 @@ impl State {
     fn open_team(&mut self) {
         let first = self.shown().and_then(|s| s.agents.first()).map(|a| a.slug.clone());
         self.team = Some(first.unwrap_or_default());
+        self.usage = false;
         if self.shown().is_some_and(|s| s.agents.is_empty()) {
             self.new_agent();
         }
+    }
+
+    fn open_usage(&mut self) {
+        self.team = None;
+        self.form = None;
+        self.usage = true;
     }
 
     fn open_heartbeats(&mut self) {
@@ -364,7 +379,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut layer = vec![];
     let mut body =
         row().w_full().h_full().fill(k.c.page).child(sidebar(s, snap, k, dark).key("sidebar")).child(edge(k));
-    if let Some(slug) = &s.team {
+    if s.usage {
+        body = body.child(usage(snap, k, dark).key("usage"));
+    } else if let Some(slug) = &s.team {
         body = body.child(team(s, snap, slug, k, dark, &mut layer).key("team"));
     } else {
         let aside = match (&s.heartbeats, &snap.agent) {
@@ -399,6 +416,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 /// The first screen: open a folder.
 fn start(s: &State, k: &Kit) -> El {
+    if let Some(folder) = &s.doubtful {
+        return doubt(folder, k);
+    }
     let note = |words: &str| text(words).font(k.ty.ui).color(k.c.text_muted);
     col()
         .w_full()
@@ -416,6 +436,40 @@ fn start(s: &State, k: &Kit) -> El {
                 .key("open"),
         )
         .child(note(s.lost.as_deref().unwrap_or(&s.notice)).max_w(600.0).wrap())
+}
+
+/// Before a folder is opened for the first time, unless it is empty.
+fn doubt(folder: &std::path::Path, k: &Kit) -> El {
+    let words = |words: &str| text(words).font(k.ty.ui).color(k.c.text_muted).w_full().wrap();
+    let question = col()
+        .w(480.0)
+        .gap(14.0)
+        .child(text("Do you trust this folder?").font(rune::TextStyle::new(20.0, 560.0).lh(28.0)).color(k.c.text_base))
+        .child(text(folder.display().to_string()).font(k.ty.mono).color(k.c.text_base).w_full().wrap_anywhere())
+        .child(words(
+            "Agents will work in it with your account. Its files can give them instructions, and make their programs \
+             run commands. If it comes from someone you do not know, do not open it.",
+        ))
+        .child(
+            row()
+                .gap(8.0)
+                .pt(6.0)
+                .child(
+                    Button::new("Trust and open")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut State| s.trust())
+                        .build(k)
+                        .key("trust"),
+                )
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| s.doubtful = None)
+                        .build(k)
+                        .key("doubt"),
+                ),
+        );
+    col().w_full().h_full().center().fill(k.c.page).child(question)
 }
 
 /// What prevents the agents from running, with the command to paste.
@@ -502,7 +556,7 @@ fn sidebar(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
     let mut channels =
         col().key("channels").w_full().shrink().min_h(0.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
     for c in &snap.channels {
-        let (name, on) = (c.clone(), s.team.is_none() && *c == snap.channel);
+        let (name, on) = (c.clone(), s.team.is_none() && !s.usage && *c == snap.channel);
         let works = snap.working.iter().any(|(_, w)| w == c);
         channels = channels.child(
             item(format!("channel-{c}"), format!("Channel {c}"), on, k, dark)
@@ -534,6 +588,11 @@ fn sidebar(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
             item("open-team".into(), "Agents".into(), s.team.is_some(), k, dark)
                 .child(line("Agents".into(), Some(count)))
                 .on_press(|s: &mut State| s.open_team()),
+        )
+        .child(
+            item("open-usage".into(), "Usage".into(), s.usage, k, dark)
+                .child(line("Usage".into(), None))
+                .on_press(|s: &mut State| s.open_usage()),
         )
         .child(
             item("server".into(), "Server".into(), false, k, dark)
@@ -591,6 +650,64 @@ fn team(s: &State, snap: &Shown, slug: &str, k: &Kit, dark: bool, layer: &mut Ve
         (None, None) => page.key("nobody").children(s.problem().map(|p| problem(p, s.copied, k))),
     };
     row().grow(1.0).min_w(0.0).h_full().child(list).child(edge(k)).child(page)
+}
+
+/// 950, 12.3k, 4.5M.
+fn short(n: i64) -> String {
+    match n {
+        ..1_000 => n.to_string(),
+        1_000..999_950 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+/// The page of the tokens that each agent used.
+fn usage(snap: &Shown, k: &Kit, dark: bool) -> El {
+    const WIDTH: f32 = 130.0;
+    let small = |words: &str| text(words).font(k.ty.small).color(k.c.text_faint);
+    let cell = |t: Option<Tokens>| {
+        let t = t.unwrap_or_default();
+        let cached = if t.cached > 0 { format!("+ {} from cache", short(t.cached)) } else { String::new() };
+        let used = text(short(t.read + t.written)).font(k.ty.ui_medium).color(k.c.text_base);
+        col().w(WIDTH).gap(2.0).items_end().child(used).child(small(&cached))
+    };
+    let line = |name: El, u: Option<&Usage>| {
+        row()
+            .w_full()
+            .py(10.0)
+            .items_start()
+            .child(name.font(k.ty.ui_medium).grow(1.0).min_w(0.0).truncate())
+            .child(cell(u.map(|u| u.today)))
+            .child(cell(u.map(|u| u.week)))
+            .child(cell(u.map(|u| u.total)))
+    };
+    let of = |slug: &str| snap.usage.iter().find(|u| u.agent == slug);
+    let sum = |part: fn(&Usage) -> Tokens| {
+        snap.usage.iter().map(part).fold(Tokens::default(), |a, b| Tokens {
+            read: a.read + b.read,
+            cached: a.cached + b.cached,
+            written: a.written + b.written,
+        })
+    };
+    let all = Usage { agent: String::new(), today: sum(|u| u.today), week: sum(|u| u.week), total: sum(|u| u.total) };
+    let rule = || el().w_full().h(1.0).fill(k.c.border_base);
+    let head = ["Today", "Last 7 days", "Total"].map(|t| row().w(WIDTH).justify_end().child(small(t)));
+    let mut table = col().w_full().child(row().w_full().pb(6.0).child(el().grow(1.0)).children(head)).child(rule());
+    for a in &snap.agents {
+        let name = text(format!("@{}", a.slug)).color(hue(&a.slug, dark));
+        table = table.child(line(name, of(&a.slug)).key(format!("usage-{}", a.slug)));
+    }
+    let about = "In tokens, read and written, since Athen counts them. \"From cache\" is what an agent reads again at each \
+        step, mostly its own session: it weighs much less. A turn that fails or is stopped is not always counted.";
+    col().grow(1.0).min_w(0.0).h_full().padding(20.0).scroll(ScrollSpec { stick_bottom: false }).child(
+        col()
+            .w_full()
+            .max_w(760.0)
+            .gap(18.0)
+            .child(text("Usage").font(rune::TextStyle::new(20.0, 560.0).lh(28.0)).color(k.c.text_base))
+            .child(table.child(rule()).child(line(text("Everyone").color(k.c.text_base), Some(&all))))
+            .child(small(about).w_full().wrap()),
+    )
 }
 
 /// All that makes an agent.
@@ -1192,6 +1309,8 @@ fn main() {
             handle,
             project: None,
             team: None,
+            usage: false,
+            doubtful: None,
             parts: [PART; 2],
             close: None,
             lost: None,
