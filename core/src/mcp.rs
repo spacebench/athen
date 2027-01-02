@@ -50,10 +50,9 @@ fn answer(call: &Value, slug: &str, channel: &str, athen: &Athen) -> Option<Valu
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": [
-            tool("post", &format!("Post a message in a channel: yours, #{channel}, unless you name another. The \
-                  user and the other agents only see what you post. @slug wakes that agent up: use it only when \
-                  you need something from it, and stop when the request is done.\n\nChannels: #{}.",
-                  athen.channels().unwrap_or_default().join(", #")), &["text"], &["channel"]),
+            tool("post", "Post a message in the current channel, or in another one with `channel`. The user and \
+                  the other agents only see what you post. @slug wakes that agent up: use it only when you need \
+                  something from it, and stop when the request is done.", &["text"], &["channel"]),
             tool("open_channel", "Open a new channel, with its first message.", &["name", "text"], &[]),
             tool("query", &format!("Read anything with a SQL query (read-only). The database:\n\n{}",
                   athen.store.schema()), &["sql"], &[]),

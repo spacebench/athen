@@ -27,7 +27,7 @@ cargo build --release -p athen-gui
 
 ## Channels opened by agents
 
-You and the agents open channels the same way. The tool only says what it does, and in our tests so far no agent used it on its own. If you want one to, say when in its starting prompt, for example "Open a channel when a task is important".
+You and the agents open channels the same way. The tool only says what it does. To have an agent organize the channels, say how in its starting prompt, for example "Open a channel when a task is important".
 
 ## How it works
 
