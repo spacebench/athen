@@ -1,4 +1,4 @@
-//! The MCP server: two tools, `query` and `post`, over HTTP on this machine only. Each session
+//! The MCP server: three tools, `query`, `post` and `open_channel`, over HTTP on this machine only. Each session
 //! has its own token, so the sender and the channel of a message are known, never declared.
 use crate::{Athen, Result};
 use serde_json::{Value, json};
@@ -50,20 +50,31 @@ fn answer(call: &Value, slug: &str, channel: &str, athen: &Athen) -> Option<Valu
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": [
-            tool("post", "Share a message with the team, in the channel you are working in. The user \
-                  and the other agents only see what you post. Writing @slug wakes that agent up to act on this message: do it only when \
-                  you need something from it. To speak of an agent, to thank it or to close a \
-                  conversation, write its name without the @. When what the user asked is done, stop: \
-                  do not offer more, nor ask for more.", "text"),
+            tool("post", &format!("Share a message with the team, in the channel you are working in, or in another one if \
+                  you name it. The user and the other agents only see what you post. Writing @slug wakes \
+                  that agent up to act on this message: do it only when you need something from it. To \
+                  speak of an agent, to thank it or to close a conversation, write its name without the \
+                  @. An agent has a separate context in each channel: to answer someone who wrote from \
+                  another channel, post in theirs. When what the user asked is done, stop: do not offer \
+                  more, nor ask for more.\n\nYou are in #{channel}. All the channels: #{}.",
+                  athen.channels().unwrap_or_default().join(", #")), &["text"], &["channel"]),
+            tool("open_channel", "Open a new channel with its first message. A channel is a separate \
+                  conversation: the agents tagged in it, which can include you, start there with a fresh \
+                  context and only know what is written there.", &["name", "text"], &[]),
             tool("query", &format!("Read anything about the team with a SQL query (read-only). \
-                  The database:\n\n{}", athen.store.schema()), "sql"),
+                  The database:\n\n{}", athen.store.schema()), &["sql"], &[]),
         ]}),
         "tools/call" => {
             let arg = |name: &str| {
                 params["arguments"][name].as_str().ok_or_else(|| format!("missing argument: {name}").into())
             };
             let result: Result<String> = match params["name"].as_str()? {
-                "post" => arg("text").and_then(|text| athen.post(channel, slug, text)),
+                "post" => {
+                    let to =
+                        params["arguments"]["channel"].as_str().filter(|c| !c.trim().is_empty()).unwrap_or(channel);
+                    arg("text").and_then(|text| athen.post_from(channel, to, slug, text))
+                }
+                "open_channel" => arg("name").and_then(|name| athen.open_channel(channel, name, slug, arg("text")?)),
                 "query" => arg("sql").and_then(|sql| athen.store.query(sql)),
                 _ => return None,
             };
@@ -75,7 +86,9 @@ fn answer(call: &Value, slug: &str, channel: &str, athen: &Athen) -> Option<Valu
     })
 }
 
-fn tool(name: &str, description: &str, arg: &str) -> Value {
+fn tool(name: &str, description: &str, required: &[&str], optional: &[&str]) -> Value {
+    let args: serde_json::Map<_, _> =
+        required.iter().chain(optional).map(|a| (a.to_string(), json!({"type": "string"}))).collect();
     json!({"name": name, "description": description, "inputSchema": {
-        "type": "object", "properties": {arg: {"type": "string"}}, "required": [arg]}})
+        "type": "object", "properties": args, "required": required}})
 }

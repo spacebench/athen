@@ -68,7 +68,7 @@ pub enum Event {
     /// The session's id, to resume it next time.
     Session(String),
     Text(String),
-    /// The tool's name, a space, and its arguments in JSON. Our own tools are `post` and `query`.
+    /// The tool's name, a space, and its arguments in JSON. Ours are `post`, `query` and `open_channel`.
     ToolCall(String),
     ToolResult(String),
     /// Something it asked to do and that Athen refused, as in `ToolCall`.
@@ -180,7 +180,11 @@ impl Harness for Claude {
         )?;
         let mut cmd = Command::new("claude");
         cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto"])
-            .args(["--allowedTools", "mcp__athen__query,mcp__athen__post", "--strict-mcp-config"])
+            .args([
+                "--allowedTools",
+                "mcp__athen__query,mcp__athen__post,mcp__athen__open_channel",
+                "--strict-mcp-config",
+            ])
             // Claude Code's own messaging reaches the user's other sessions, not the team.
             .args(["--disallowedTools", "SendMessage,ListAgents"])
             .args(["--model", &agent.model, "--effort", &agent.effort])

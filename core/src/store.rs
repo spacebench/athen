@@ -14,23 +14,26 @@ pub trait Store: Send + Sync {
     fn add_agent(&self, agent: &Agent) -> Result<()>;
     fn agents(&self) -> Result<Vec<Agent>>;
 
-    /// Add a message to a channel, with one pending delivery per recipient.
-    fn post(&self, channel: &str, sender: &str, text: &str, recipients: &[String]) -> Result<i64>;
+    /// Add a message to a channel, which is created if needed, written from `origin`, with one pending delivery per recipient.
+    fn post(&self, channel: &str, origin: &str, sender: &str, text: &str, recipients: &[String]) -> Result<i64>;
     fn messages(&self, channel: &str) -> Result<Vec<Message>>;
-    /// The channels that have messages, oldest first.
+    /// Add a channel, if it does not exist.
+    fn add_channel(&self, name: &str) -> Result<()>;
+    /// Oldest first: 'general', then the others.
     fn channels(&self) -> Result<Vec<String>>;
 
     /// Take every pending message of one session that is not already working, in a channel
-    /// where fewer than `max` deliveries were handled since the user's last message.
-    fn claim(&self, max: i64) -> Result<Option<(Session, Vec<Message>)>>;
+    /// where fewer than `max` deliveries were handled since the user's last message there, and
+    /// fewer than `total` in the project since the user's last message anywhere.
+    fn claim(&self, max: i64, total: i64) -> Result<Option<(Session, Vec<Message>)>>;
     /// Close the deliveries taken by `claim`.
     fn finish(&self, s: &Session, ok: bool) -> Result<()>;
     /// Put back deliveries interrupted by a shutdown; returns how many are now pending.
     fn recover(&self) -> Result<i64>;
     /// The sessions at work: agent and channel.
     fn working(&self) -> Result<Vec<(String, String)>>;
-    /// Deliveries already handled in a channel since the user's last message.
-    fn wakeups_since_user(&self, channel: &str) -> Result<i64>;
+    /// Deliveries already handled since the user's last message, in a channel or in all of them.
+    fn wakeups_since_user(&self, channel: Option<&str>) -> Result<i64>;
 
     /// Keep the id the harness gave to a session, to resume it.
     fn set_session(&self, s: &Session, id: &str) -> Result<()>;
@@ -48,9 +51,15 @@ CREATE TABLE IF NOT EXISTS agents (
   effort TEXT NOT NULL,
   prompt TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS channels (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE
+);
+INSERT OR IGNORE INTO channels (name) VALUES ('general');
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY,
   channel TEXT NOT NULL,        -- 'general', or any other name
+  origin TEXT NOT NULL DEFAULT '', -- the channel its sender was working in
   sender TEXT NOT NULL,         -- an agent's slug, or 'user' for the human
   text TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -88,6 +97,15 @@ ALTER TABLE agents DROP COLUMN session_id;
 COMMIT;
 ";
 
+/// Until Athen 0.2.0, channels were only names on messages, always written from their own channel.
+const FROM_0_2_0: &str = "
+BEGIN;
+ALTER TABLE messages ADD COLUMN origin TEXT NOT NULL DEFAULT '';
+UPDATE messages SET origin = channel;
+INSERT OR IGNORE INTO channels (name) SELECT channel FROM messages GROUP BY channel ORDER BY min(id);
+COMMIT;
+";
+
 /// Each delivery with the channel of its message.
 const ALL: &str = "(SELECT * FROM deliveries JOIN messages ON id = message_id)";
 
@@ -107,6 +125,9 @@ impl Sqlite {
         if db.prepare("SELECT bus_id FROM messages").is_ok() {
             db.execute_batch(FROM_0_1_0)?;
         }
+        if db.prepare("SELECT origin FROM messages").is_err() {
+            db.execute_batch(FROM_0_2_0)?;
+        }
         Ok(Self { path: path.into(), db: Mutex::new(db) })
     }
 
@@ -116,7 +137,7 @@ impl Sqlite {
 }
 
 fn message(r: &rusqlite::Row) -> rusqlite::Result<Message> {
-    Ok(Message { id: r.get(0)?, sender: r.get(1)?, text: r.get(2)?, created_at: r.get(3)? })
+    Ok(Message { id: r.get(0)?, sender: r.get(1)?, text: r.get(2)?, created_at: r.get(3)?, origin: r.get(4)? })
 }
 
 impl Store for Sqlite {
@@ -181,10 +202,14 @@ impl Store for Sqlite {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    fn post(&self, channel: &str, sender: &str, text: &str, recipients: &[String]) -> Result<i64> {
+    fn post(&self, channel: &str, origin: &str, sender: &str, text: &str, recipients: &[String]) -> Result<i64> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        tx.execute("INSERT INTO messages (channel, sender, text) VALUES (?, ?, ?)", [channel, sender, text])?;
+        tx.execute("INSERT OR IGNORE INTO channels (name) VALUES (?)", [channel])?;
+        tx.execute(
+            "INSERT INTO messages (channel, origin, sender, text) VALUES (?, ?, ?, ?)",
+            [channel, origin, sender, text],
+        )?;
         let id = tx.last_insert_rowid();
         for slug in recipients {
             tx.execute("INSERT INTO deliveries (message_id, agent) VALUES (?, ?)", params![id, slug])?;
@@ -195,17 +220,23 @@ impl Store for Sqlite {
 
     fn messages(&self, channel: &str) -> Result<Vec<Message>> {
         let db = self.db();
-        let mut stmt = db.prepare("SELECT id, sender, text, created_at FROM messages WHERE channel = ? ORDER BY id")?;
+        let mut stmt =
+            db.prepare("SELECT id, sender, text, created_at, origin FROM messages WHERE channel = ? ORDER BY id")?;
         Ok(stmt.query_map([channel], message)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn add_channel(&self, name: &str) -> Result<()> {
+        self.db().execute("INSERT OR IGNORE INTO channels (name) VALUES (?)", [name])?;
+        Ok(())
     }
 
     fn channels(&self) -> Result<Vec<String>> {
         let db = self.db();
-        let mut stmt = db.prepare("SELECT channel FROM messages GROUP BY channel ORDER BY min(id)")?;
+        let mut stmt = db.prepare("SELECT name FROM channels ORDER BY id")?;
         Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn claim(&self, max: i64) -> Result<Option<(Session, Vec<Message>)>> {
+    fn claim(&self, max: i64, total: i64) -> Result<Option<(Session, Vec<Message>)>> {
         let mut db = self.db();
         let tx = db.transaction()?;
         let found = tx
@@ -216,10 +247,12 @@ impl Store for Sqlite {
              WHERE d.status = 'pending'
              AND NOT EXISTS (SELECT 1 FROM {ALL} WHERE agent = d.agent AND channel = d.channel AND status = 'running')
              AND (SELECT count(*) FROM {ALL} WHERE channel = d.channel AND status <> 'pending' AND id >
-                  (SELECT coalesce(max(id), 0) FROM messages WHERE channel = d.channel AND sender = 'user')) < ?
+                  (SELECT coalesce(max(id), 0) FROM messages WHERE channel = d.channel AND sender = 'user')) < ?1
+             AND (SELECT count(*) FROM {ALL} WHERE status <> 'pending' AND id >
+                  (SELECT coalesce(max(id), 0) FROM messages WHERE sender = 'user')) < ?2
              ORDER BY d.id LIMIT 1"
             ))?
-            .query_map([max], |r| {
+            .query_map([max, total], |r| {
                 Ok(Session {
                     agent: Agent {
                         slug: r.get(0)?,
@@ -238,7 +271,7 @@ impl Store for Sqlite {
         let key = [&session.agent.slug, &session.channel];
         let messages = tx
             .prepare(&format!(
-                "SELECT id, sender, text, created_at FROM {ALL}
+                "SELECT id, sender, text, created_at, origin FROM {ALL}
              WHERE agent = ? AND channel = ? AND status = 'pending' ORDER BY id"
             ))?
             .query_map(key, message)?
@@ -273,11 +306,11 @@ impl Store for Sqlite {
         Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn wakeups_since_user(&self, channel: &str) -> Result<i64> {
+    fn wakeups_since_user(&self, channel: Option<&str>) -> Result<i64> {
         Ok(self.db().query_row(
             &format!(
-                "SELECT count(*) FROM {ALL} WHERE channel = ?1 AND status <> 'pending' AND id >
-             (SELECT coalesce(max(id), 0) FROM messages WHERE channel = ?1 AND sender = 'user')"
+                "SELECT count(*) FROM {ALL} WHERE (?1 IS NULL OR channel = ?1) AND status <> 'pending' AND id >
+             (SELECT coalesce(max(id), 0) FROM messages WHERE (?1 IS NULL OR channel = ?1) AND sender = 'user')"
             ),
             [channel],
             |r| r.get(0),

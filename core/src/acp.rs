@@ -278,7 +278,7 @@ fn describe(call: &Value) -> String {
 /// whole: a shell command that only mentions them is not one of ours.
 fn own_tool(call: &Value) -> Option<(&'static str, &Value)> {
     let input = &call["rawInput"];
-    ["post", "query"].into_iter().find_map(|tool| {
+    ["post", "query", "open_channel"].into_iter().find_map(|tool| {
         if input["ServerName"] == "athen" && input["ToolName"] == tool {
             return Some((tool, &input["Arguments"])); // Antigravity
         }

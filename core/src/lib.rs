@@ -23,10 +23,13 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 
 /// The channel every project has.
 pub const GENERAL: &str = "general";
+const BAD_CHANNEL: &str = "a channel's name is made of letters, digits, - and _";
 /// The human's name on the bus.
 pub const USER: &str = "user";
 /// Agents stop waking each other in a channel after this many times, until the user writes there.
 pub const MAX_WAKEUPS: i64 = 30;
+/// The same for the whole project: agents can open channels, so the other limit is not enough.
+pub const MAX_TOTAL: i64 = 100;
 
 #[derive(Clone, Default, Debug)]
 pub struct Agent {
@@ -52,6 +55,8 @@ pub struct Message {
     pub sender: String,
     pub text: String,
     pub created_at: String,
+    /// The channel its sender was working in, which can be another one.
+    pub origin: String,
 }
 
 /// One thing that happened in a session.
@@ -63,6 +68,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// For a tool call: one of its arguments, if it is a text.
+    pub fn arg(&self, name: &str) -> Option<String> {
+        let args: serde_json::Value = serde_json::from_str(self.text.split_once(' ')?.1).ok()?;
+        args[name].as_str().map(String::from)
+    }
+
     /// For a tool call: the tool's name, and the values it was given.
     pub fn tool(&self) -> (&str, String) {
         let (name, json) = self.text.split_once(' ').unwrap_or((&self.text, ""));
@@ -146,12 +157,17 @@ impl Athen {
         self.store.agents()
     }
 
-    /// `general`, then the others. A channel exists once it has a message.
+    /// Create a channel; gives its name as it is kept.
+    pub fn add_channel(&self, name: &str) -> Result<String> {
+        let name = channel_name(name).ok_or(BAD_CHANNEL)?;
+        self.store.add_channel(&name)?;
+        (self.on_change)();
+        Ok(name)
+    }
+
+    /// `general`, then the others.
     pub fn channels(&self) -> Result<Vec<String>> {
-        let mut channels = self.store.channels()?;
-        channels.retain(|c| c != GENERAL);
-        channels.insert(0, GENERAL.into());
-        Ok(channels)
+        self.store.channels()
     }
 
     pub fn messages(&self, channel: &str) -> Result<Vec<Message>> {
@@ -180,19 +196,44 @@ impl Athen {
 
     /// Put a message in a channel and wake up the agents it tags. Says what it did.
     pub fn post(&self, channel: &str, sender: &str, text: &str) -> Result<String> {
-        let channel = channel_name(channel).ok_or("a channel's name is made of letters, digits, - and _")?;
+        self.send(channel, channel, sender, text)
+    }
+
+    /// An agent's message, from the channel it works in to that one or another that exists.
+    fn post_from(&self, origin: &str, channel: &str, sender: &str, text: &str) -> Result<String> {
+        let name = channel_name(channel).unwrap_or_default();
+        if !self.channels()?.contains(&name) {
+            return Err(format!("there is no channel #{channel}: open it with open_channel").into());
+        }
+        self.send(&name, origin, sender, text)
+    }
+
+    /// Open a channel with its first message.
+    fn open_channel(&self, origin: &str, name: &str, sender: &str, text: &str) -> Result<String> {
+        let taken = channel_name(name).filter(|n| self.channels().is_ok_and(|all| all.contains(n)));
+        if let Some(name) = taken {
+            return Err(format!("#{name} already exists: write there with post, or choose another name").into());
+        }
+        self.send(name, origin, sender, text)
+    }
+
+    fn send(&self, channel: &str, origin: &str, sender: &str, text: &str) -> Result<String> {
+        let channel = channel_name(channel).ok_or(BAD_CHANNEL)?;
         if text.trim().is_empty() {
             return Err("the message is empty".into());
         }
+        let origin = channel_name(origin).unwrap_or_default();
         let agents = self.agents()?;
+        // An agent cannot wake itself up, except in another channel, where it is another session.
+        let myself = if origin == channel { sender } else { "" };
         let (known, unknown): (Vec<_>, Vec<_>) = tags(text)
             .into_iter()
-            .filter(|t| t != sender && t != USER)
+            .filter(|t| t != myself && t != USER)
             .partition(|t| agents.iter().any(|a| a.slug == *t));
-        let id = self.store.post(&channel, sender, text, &known)?;
+        let id = self.store.post(&channel, &origin, sender, text, &known)?;
         let _ = self.wake.send(());
         (self.on_change)();
-        let mut said = format!("Message {id} posted.");
+        let mut said = format!("Message {id} posted in #{channel}.");
         for (what, slugs) in [("Tagged", known), ("No such agent", unknown)] {
             if !slugs.is_empty() {
                 said += &format!(" {what}: @{}.", slugs.join(", @"));
@@ -212,10 +253,11 @@ impl Athen {
         self.paused.load(SeqCst)
     }
 
-    /// True when the agents woke each other up too many times in a channel since the user's last
-    /// message there.
+    /// True when the agents woke each other up too many times since the user's last message, in
+    /// this channel or in the whole project.
     pub fn exhausted(&self, channel: &str) -> Result<bool> {
-        Ok(self.store.wakeups_since_user(channel)? >= MAX_WAKEUPS)
+        Ok(self.store.wakeups_since_user(Some(channel))? >= MAX_WAKEUPS
+            || self.store.wakeups_since_user(None)? >= MAX_TOTAL)
     }
 
     /// Stop the agents at work. Their messages are delivered again next time.
@@ -235,7 +277,7 @@ impl Athen {
     /// thread calls it, each time something may have changed.
     fn dispatch(self: &Arc<Self>) {
         while !self.paused() {
-            let Ok(Some((session, messages))) = self.store.claim(MAX_WAKEUPS) else { break };
+            let Ok(Some((session, messages))) = self.store.claim(MAX_WAKEUPS, MAX_TOTAL) else { break };
             (self.on_change)();
             let athen = self.clone();
             std::thread::spawn(move || {
@@ -335,7 +377,11 @@ fn input(session: &Session, note: &str, messages: &[Message]) -> String {
         parts.extend((!note.is_empty()).then(|| note.into()));
     }
     for m in messages {
-        parts.push(format!("[Message {} in #{channel} from @{} to you, @{}]\n{}", m.id, m.sender, agent.slug, m.text));
+        let from = if m.origin == *channel { String::new() } else { format!(", who is in #{},", m.origin) };
+        parts.push(format!(
+            "[Message {} in #{channel} from @{}{from} to you, @{}]\n{}",
+            m.id, m.sender, agent.slug, m.text
+        ));
     }
     parts.join("\n\n")
 }
@@ -398,24 +444,24 @@ mod tests {
     #[test]
     fn a_busy_session_gets_its_waiting_messages_together() {
         let s = store();
-        s.post(GENERAL, USER, "one", &louis()).unwrap();
-        let (session, messages) = s.claim(9).unwrap().unwrap();
+        s.post(GENERAL, GENERAL, USER, "one", &louis()).unwrap();
+        let (session, messages) = s.claim(9, 99).unwrap().unwrap();
         assert_eq!(messages.len(), 1);
-        s.post(GENERAL, "marie", "two", &louis()).unwrap();
-        s.post(GENERAL, "marie", "three", &louis()).unwrap();
-        assert!(s.claim(9).unwrap().is_none(), "louis is working");
+        s.post(GENERAL, GENERAL, "marie", "two", &louis()).unwrap();
+        s.post(GENERAL, GENERAL, "marie", "three", &louis()).unwrap();
+        assert!(s.claim(9, 99).unwrap().is_none(), "louis is working");
         s.finish(&session, true).unwrap();
-        assert_eq!(s.claim(9).unwrap().unwrap().1.len(), 2);
+        assert_eq!(s.claim(9, 99).unwrap().unwrap().1.len(), 2);
         assert_eq!(s.recover().unwrap(), 2);
     }
 
     #[test]
     fn an_agent_has_a_separate_session_in_each_channel() {
         let s = store();
-        s.post(GENERAL, USER, "one", &louis()).unwrap();
-        s.post("invoices", USER, "two", &louis()).unwrap();
-        let (general, _) = s.claim(9).unwrap().unwrap();
-        let (invoices, messages) = s.claim(9).unwrap().unwrap();
+        s.post(GENERAL, GENERAL, USER, "one", &louis()).unwrap();
+        s.post("invoices", "invoices", USER, "two", &louis()).unwrap();
+        let (general, _) = s.claim(9, 99).unwrap().unwrap();
+        let (invoices, messages) = s.claim(9, 99).unwrap().unwrap();
         assert_eq!((general.channel.as_str(), invoices.channel.as_str()), (GENERAL, "invoices"));
         assert_eq!(messages[0].text, "two");
         s.set_session(&general, "g").unwrap();
@@ -429,24 +475,57 @@ mod tests {
         assert!(s.reset("louis", "invoices").unwrap());
         assert!(s.entries("louis", "invoices").unwrap().is_empty());
         assert_eq!(s.messages("invoices").unwrap().len(), 1);
-        s.post(GENERAL, USER, "three", &louis()).unwrap();
-        assert_eq!(s.claim(9).unwrap().unwrap().0.id.as_deref(), Some("g"), "the other session goes on");
+        s.post(GENERAL, GENERAL, USER, "three", &louis()).unwrap();
+        assert_eq!(s.claim(9, 99).unwrap().unwrap().0.id.as_deref(), Some("g"), "the other session goes on");
     }
 
     #[test]
     fn the_limit_of_wakeups_is_per_channel() {
         let s = store();
         for channel in [GENERAL, "invoices"] {
-            s.post(channel, USER, "go", &[]).unwrap();
+            s.post(channel, channel, USER, "go", &[]).unwrap();
         }
-        s.post(GENERAL, "marie", "one", &louis()).unwrap();
-        s.finish(&s.claim(1).unwrap().unwrap().0, true).unwrap();
-        s.post(GENERAL, "marie", "two", &louis()).unwrap();
-        assert!(s.claim(1).unwrap().is_none());
-        s.post("invoices", "marie", "one", &louis()).unwrap();
-        assert_eq!(s.claim(1).unwrap().unwrap().0.channel, "invoices");
-        s.post(GENERAL, USER, "go on", &[]).unwrap();
-        assert_eq!(s.claim(1).unwrap().unwrap().0.channel, GENERAL);
+        s.post(GENERAL, GENERAL, "marie", "one", &louis()).unwrap();
+        s.finish(&s.claim(1, 99).unwrap().unwrap().0, true).unwrap();
+        s.post(GENERAL, GENERAL, "marie", "two", &louis()).unwrap();
+        assert!(s.claim(1, 99).unwrap().is_none());
+        s.post("invoices", "invoices", "marie", "one", &louis()).unwrap();
+        assert_eq!(s.claim(1, 99).unwrap().unwrap().0.channel, "invoices");
+        s.post(GENERAL, GENERAL, USER, "go on", &[]).unwrap();
+        assert_eq!(s.claim(1, 99).unwrap().unwrap().0.channel, GENERAL);
+    }
+
+    #[test]
+    fn there_is_a_limit_for_the_whole_project() {
+        let s = store();
+        s.post(GENERAL, GENERAL, USER, "go", &[]).unwrap();
+        for channel in ["a", "b"] {
+            s.post(channel, GENERAL, "marie", "go", &louis()).unwrap();
+            s.finish(&s.claim(9, 2).unwrap().unwrap().0, true).unwrap();
+        }
+        s.post("c", GENERAL, "marie", "go", &louis()).unwrap();
+        assert!(s.claim(9, 2).unwrap().is_none());
+        s.post(GENERAL, GENERAL, USER, "go on", &[]).unwrap();
+        assert_eq!(s.claim(9, 2).unwrap().unwrap().0.channel, "c");
+    }
+
+    #[test]
+    fn agents_open_channels_and_write_in_the_others() {
+        let folder = std::env::temp_dir().join(format!("athen-{}", uuid::Uuid::new_v4()));
+        let a = Athen::open(&folder, || {}).unwrap();
+        a.set_paused(true);
+        a.store.add_agent(&Agent { slug: "louis".into(), ..Agent::default() }).unwrap();
+        assert!(a.post_from(GENERAL, "invoices", "louis", "hi").is_err(), "it does not exist");
+        assert!(a.post(GENERAL, "louis", "@louis hi").unwrap().ends_with("posted in #general."), "not himself");
+        // In another channel, louis is another session.
+        let said = a.open_channel(GENERAL, "#Invoices", "louis", "@louis check them").unwrap();
+        assert_eq!(said, "Message 2 posted in #invoices. Tagged: @louis.");
+        assert!(a.open_channel(GENERAL, "invoices", "louis", "again").is_err(), "it exists");
+        a.post_from("invoices", "general", "louis", "@louis done").unwrap();
+        assert_eq!(a.messages(GENERAL).unwrap()[1].origin, "invoices");
+        assert_eq!(a.channels().unwrap(), [GENERAL, "invoices"]);
+        assert_eq!(a.add_channel("# Empty one").unwrap(), "empty-one");
+        assert!(a.post_from(GENERAL, "empty-one", "louis", "first here").is_ok());
     }
 
     #[test]
@@ -462,11 +541,21 @@ mod tests {
     fn the_first_input_has_the_prompt_and_the_next_ones_do_not() {
         let agent = Agent { slug: "louis".into(), prompt: "Be brief.".into(), ..Agent::default() };
         let mut s = Session { agent, channel: GENERAL.into(), id: None };
-        let m = [Message { id: 7, sender: USER.into(), text: "Hi".into(), created_at: String::new() }];
+        let mut m = [Message {
+            id: 7,
+            sender: USER.into(),
+            text: "Hi".into(),
+            created_at: String::new(),
+            origin: GENERAL.into(),
+        }];
         let message = "[Message 7 in #general from @user to you, @louis]\nHi";
         assert_eq!(input(&s, "", &m), format!("You are louis.\n\nBe brief.\n\n{message}"));
         assert_eq!(input(&s, "Note.", &m), format!("You are louis.\n\nBe brief.\n\nNote.\n\n{message}"));
         s.id = Some("x".into());
         assert_eq!(input(&s, "Note.", &m), message);
+        m[0].origin = "invoices".into();
+        assert!(
+            input(&s, "", &m).starts_with("[Message 7 in #general from @user, who is in #invoices, to you, @louis]")
+        );
     }
 }

@@ -4,7 +4,7 @@
 //! It starts by asking for a project folder; `athen folder` opens that one directly.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use athen_core::{Agent, Athen, Entry, GENERAL, Message, Result, USER, channel_name, harness};
+use athen_core::{Agent, Athen, Entry, GENERAL, Message, Result, USER, harness};
 use rune::{
     App, AppHandle, AppSpec, Color, Cx, El, FileDialogOptions, PopupMenuRequest, ScrollSpec, TextEdit, Tx, col, el,
     oklch, row, text,
@@ -46,12 +46,8 @@ struct Snapshot {
 
 impl Snapshot {
     fn read(athen: &Athen, place: Place) -> Result<Self> {
-        let mut channels = athen.channels()?;
-        if !channels.contains(&place.channel) {
-            channels.push(place.channel.clone()); // new: it has no message yet
-        }
         Ok(Self {
-            channels,
+            channels: athen.channels()?,
             agents: athen.agents()?,
             messages: athen.messages(&place.channel)?,
             session: match &place.agent {
@@ -188,12 +184,13 @@ impl State {
     }
 
     fn add_channel(&mut self) {
-        match channel_name(&self.new_channel.text) {
-            Some(channel) => {
+        let Some(project) = &self.project else { return };
+        match project.athen.add_channel(&self.new_channel.text) {
+            Ok(channel) => {
                 self.new_channel = TextEdit::new("");
                 self.enter(channel);
             }
-            None => self.notice = "A channel's name is made of letters, digits, - and _.".into(),
+            Err(e) => self.notice = e.to_string(),
         }
     }
 
@@ -491,6 +488,10 @@ fn channel(s: &State, snap: &Snapshot, k: &Kit, dark: bool) -> El {
                         .gap(8.0)
                         .items_center()
                         .child(text(format!("@{}", m.sender)).font(k.ty.ui_medium).color(hue(&m.sender, dark)))
+                        .children(
+                            (m.origin != snap.place.channel)
+                                .then(|| text(format!("from #{}", m.origin)).font(k.ty.small).color(k.c.text_accent)),
+                        )
                         .child(text(format!("{} · {time} UTC", m.id)).font(k.ty.small).color(k.c.text_faint)),
                 )
                 .child(Markdown::new(m.text.clone()).hard_breaks(true).selectable(true).build(k).w_full()),
@@ -593,7 +594,15 @@ fn entry(e: &Entry, unfolded: bool, k: &Kit) -> El {
         "input" => card("Woken up with", k.c.text_muted).child(words(&e.text)),
         "text" => words(&e.text).px(10.0),
         "tool_call" => match e.tool() {
-            ("post", message) => card("Posted in the channel", k.c.text_accent).child(words(&message)),
+            ("post" | "open_channel", _) => {
+                let to = |name| e.arg(name).filter(|c| !c.is_empty());
+                let label = match (to("name"), to("channel")) {
+                    (Some(new), _) => format!("Opened a channel: {new}"),
+                    (_, Some(other)) => format!("Posted in #{}", other.trim_start_matches('#')),
+                    _ => "Posted in the channel".into(),
+                };
+                card(&label, k.c.text_accent).child(words(&e.arg("text").unwrap_or_default()))
+            }
             (name, args) => col()
                 .px(10.0)
                 .gap(2.0)
