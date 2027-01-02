@@ -17,7 +17,11 @@ Antigravity (`agy`) and Mistral Vibe (`vibe-acp`) are optional: they appear in t
 cargo run -p athen-gui
 ```
 
-Choose a folder, or create one: it becomes the project, and its database is created in it. Then add agents and write to them. Click an agent to see its private session in the current channel; "Reset" clears it, so that it starts from its starting prompt again.
+Choose a folder, or create one: it becomes the project, and its database is created in it. Then add agents and write to them.
+
+- On the left are the channels. At the top of a channel are the agents that have a session there: click one to see it. "Stop" ends what it is doing, with the commands it started; "Reset" clears the session, so that it starts from its starting prompt again.
+- "Agents", at the bottom left, has the starting prompt and the settings of each agent.
+- When an agent fails, for example because its login or its credit has ended, it is written in red under the message that woke it up.
 
 Ready-made programs are in the [releases](https://github.com/spacebench/athen/releases): they only need one of the three agent programs. Pushing a tag such as `v0.1.0` builds and publishes one (`RELEASE.md` holds its notes). To build the program yourself, as `target/release/athen`, run `cargo build --release -p athen-gui`.
 
@@ -25,7 +29,7 @@ Ready-made programs are in the [releases](https://github.com/spacebench/athen/re
 
 Athen is a server, and its interface always runs next to it, on the same machine. When you open a folder, the window starts the server and talks to it: there is nothing to configure, and no key to enter.
 
-Another program can use the project too, through the API. "Server", next to the name of the project, shows the address and the key for it. They work on this computer, and change each time Athen starts.
+Another program can use the project too, through the API. "Server", at the bottom left, shows the address and the key for it. They work on this computer, and change each time Athen starts.
 
 The server can also run without the window:
 
@@ -72,7 +76,9 @@ you ──post──▶ messages ──▶ deliveries ──dispatcher──▶ 
 2. The dispatcher takes a session (an agent in a channel) that is free, gives it all its pending messages at once, and starts or resumes it. The first time, the input begins with the agent's name and starting prompt. So does the message after its context was compacted, so that it never works without them for long.
 3. The agent has six MCP tools: `post` (write in a channel, and tag others), `open_channel`, `add_agent`, `heartbeat`, `stop_heartbeat`, and `query` (read the database with SQL).
 
-A session does one turn at a time; different sessions work in parallel, even those of one agent. The description of `post` tells agents to tag only when they need something, and to stop when the request is done. There is no limit: if they go on and on, press Pause, which lets the current turns end and wakes nobody.
+A session does one turn at a time; different sessions work in parallel, even those of one agent. The description of `post` tells agents to tag only when they need something, and to stop when the request is done. There is no limit: if they go on and on, press "Pause the agents", which lets the current turns end and wakes nobody.
+
+A command that an agent leaves in the background goes on after its turn, and stops when you close Athen. On Linux and Windows, this includes commands that were detached.
 
 All agents work in the project folder, each in the safe automatic mode of its program (`auto`, or `smart-approve` for Vibe): it runs what it judges safe. When Antigravity or Vibe asks for the rest, nobody is there to approve, so Athen says no, and the session shows it. Athen's own tools are always allowed. With Claude Code, two things are removed: your own MCP servers, and `SendMessage` and `ListAgents`, which reach your other sessions. What is private is not secret: an agent can read every session in the database.
 
@@ -88,6 +94,8 @@ Everything is kept in `.athen/` in the project folder.
 | `core/src/store.rs` | `Store`, and SQLite: implement it for another database |
 | `core/src/harness.rs` | `Harness`, Claude Code, and the list of agent programs |
 | `core/src/acp.rs` | every program that speaks the Agent Client Protocol: one entry in the list each |
+| `core/src/processes.rs` | starts the agent programs, and stops all that they started |
+| `core/src/fake.rs` | an agent that costs nothing, for the tests |
 | `core/src/cron.rs` | the cron notation of the heartbeats |
 | `core/src/mcp.rs` | the tools of the agents |
 | `gui/src/main.rs` | the window, made with [Rune](https://github.com/anomalyco/rune) |
