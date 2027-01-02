@@ -232,13 +232,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         body = body.child(session(s, &project.snap, slug, k, dark).key("session-pane"));
     }
     if let Some(form) = &s.form {
-        form_dialog(s, form, k, &mut layer);
+        form_dialog(s, form, k, dark, &mut layer);
     }
     if let Some(menu) = &s.menu {
         Menu::from_popup_menu("menu", menu, |s: &mut State, picked, tx: &mut Tx| {
             s.menu = None;
             tx.resolve_popup_menu(picked);
-        }).build(k, &mut layer);
+        }).surface_fill(raised(dark)).build(k, &mut layer);
     }
     rune_kit::root(body, layer)
 }
@@ -407,13 +407,13 @@ fn long(id: i64, source: &str, unfolded: bool, k: &Kit) -> El {
     all
 }
 
-fn form_dialog(s: &State, form: &Form, k: &Kit, layer: &mut Vec<El>) {
+fn form_dialog(s: &State, form: &Form, k: &Kit, dark: bool, layer: &mut Vec<El>) {
     // The menus open above the dialog, so they are added to the layer after it.
     let mut menus = vec![];
     let names: Vec<_> = harness::HARNESSES.iter().map(|h| h.name()).collect();
     let mut select = |i: usize, label: &str, options: &[&str], current: &str, set: fn(&mut Form, &str)| {
         let select = Select::new(format!("select-{i}"), options).label(label).current(Some(current))
-            .appearance(SelectAppearance::Field).fill()
+            .appearance(SelectAppearance::Field).fill().surface_fill(raised(dark))
             .open_state(&s.menus[i], move |s: &mut State| &mut s.menus[i])
             .on_choose(move |s: &mut State, v: &str, _: &mut Tx| if let Some(f) = &mut s.form { set(f, v) })
             .build(k, &mut menus);
@@ -443,6 +443,11 @@ fn form_dialog(s: &State, form: &Form, k: &Kit, layer: &mut Vec<El>) {
             .child(Button::new("Add").variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.add_agent()).build(k).key("add")))
         .build(k, layer);
     layer.extend(menus);
+}
+
+/// The background of a menu, which must stand out from what it covers.
+fn raised(dark: bool) -> Color {
+    if dark { oklch(0.32, 0.005, 270.0) } else { Color::WHITE }
 }
 
 /// A colour for each name, always the same.
