@@ -9,8 +9,8 @@ use crate::mcp::TOOLS;
 use athen_api::AUTO;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Lines, Write};
-use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::io::{BufRead, BufReader, Lines, Read, Write};
+use std::process::{ChildStdin, Command, Stdio};
 
 pub struct Acp {
     pub name: &'static str,
@@ -39,7 +39,8 @@ impl Acp {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut link = Link::new(child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let mut stdout = child.stdout.take().unwrap();
+        let mut link = Link::new(child.stdin.take().unwrap(), &mut stdout);
         let answer = link.open().and_then(|_| link.call("session/new", json!({"cwd": folder, "mcpServers": []})));
         drop(link);
         let _ = child.kill();
@@ -94,7 +95,7 @@ impl Harness for Acp {
         &self,
         turn: &Turn,
         stdin: ChildStdin,
-        stdout: ChildStdout,
+        stdout: &mut dyn Read,
         emit: &mut dyn FnMut(Event) -> Result<()>,
     ) -> Result<bool> {
         let mut link = Link::new(stdin, stdout);
@@ -137,14 +138,14 @@ impl Harness for Acp {
 }
 
 /// The conversation with the program.
-struct Link {
+struct Link<'a> {
     stdin: ChildStdin,
-    lines: Lines<BufReader<ChildStdout>>,
+    lines: Lines<BufReader<&'a mut dyn Read>>,
     last: i64,
 }
 
-impl Link {
-    fn new(stdin: ChildStdin, stdout: ChildStdout) -> Self {
+impl<'a> Link<'a> {
+    fn new(stdin: ChildStdin, stdout: &'a mut dyn Read) -> Self {
         Self { stdin, lines: BufReader::new(stdout).lines(), last: 0 }
     }
 

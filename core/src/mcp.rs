@@ -169,6 +169,5 @@ mod tests {
         let marie = &athen.agents().unwrap()[0];
         assert_eq!((marie.compaction.as_str(), marie.prompt.as_str()), ("150000", "You write."));
         assert!(athen.messages("general").unwrap().is_empty() && athen.working().unwrap().is_empty());
-        std::fs::remove_dir_all(folder).unwrap();
     }
 }

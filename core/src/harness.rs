@@ -8,9 +8,9 @@ use athen_api::AUTO;
 pub use athen_api::{Choice, Choices, Problem};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{ChildStdin, ChildStdout, Command};
+use std::process::{ChildStdin, Command};
 
 pub trait Harness: Send + Sync {
     fn name(&self) -> &'static str;
@@ -29,7 +29,7 @@ pub trait Harness: Send + Sync {
         &self,
         turn: &Turn,
         stdin: ChildStdin,
-        stdout: ChildStdout,
+        stdout: &mut dyn Read,
         emit: &mut dyn FnMut(Event) -> Result<()>,
     ) -> Result<bool>;
 }
@@ -193,7 +193,7 @@ impl Harness for Claude {
         &self,
         turn: &Turn,
         mut stdin: ChildStdin,
-        stdout: ChildStdout,
+        stdout: &mut dyn Read,
         emit: &mut dyn FnMut(Event) -> Result<()>,
     ) -> Result<bool> {
         let _ = stdin.write_all(turn.input.as_bytes());

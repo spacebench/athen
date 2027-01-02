@@ -17,7 +17,7 @@ pub use athen_api::*;
 use cron::Cron;
 use harness::{Event, Turn};
 use keys::Keys;
-use processes::Processes;
+use processes::{Output, Processes};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
@@ -493,7 +493,12 @@ impl Athen {
         });
 
         let mut started = false;
-        let finished = harness.talk(&turn, stdin, stdout, &mut |event| {
+        let over = || {
+            let mut running = self.running.lock().unwrap();
+            running.get_mut(&pass.key).is_none_or(|r| matches!(r.child.try_wait(), Ok(Some(_)) | Err(_)))
+        };
+        let mut stdout = Output::new(stdout, &over);
+        let finished = harness.talk(&turn, stdin, &mut stdout, &mut |event| {
             let (kind, text) = match event {
                 // Claude can say it again after a compaction: only the first one is the start.
                 Event::Session(id) if !started => {

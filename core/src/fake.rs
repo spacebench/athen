@@ -8,7 +8,7 @@ use athen_api::{Choices, Problem};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ impl Harness for Fake {
         &self,
         turn: &Turn,
         stdin: ChildStdin,
-        stdout: ChildStdout,
+        stdout: &mut dyn Read,
         emit: &mut dyn FnMut(Event) -> Result<()>,
     ) -> Result<bool> {
         Claude.talk(turn, stdin, stdout, emit)
@@ -58,8 +58,7 @@ fn play() {
     let (Some(url), Some(key)) = (var("FAKE_URL"), var("FAKE_KEY")) else { return };
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input).unwrap();
-    println!(); // the test harness began a line
-    let say = |v: Value| println!("{v}");
+    let say = |v: Value| println!("\n{v}"); // the test harness can have begun a line
     let text = |t: &str| say(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}}));
     let old = var("FAKE_SESSION").filter(|s| !s.is_empty());
     say(json!({"type": "system", "subtype": "init", "session_id": old.clone().unwrap_or_else(new_epoch)}));
@@ -77,10 +76,10 @@ fn play() {
             }
             ("compact", _) => say(json!({"type": "system", "subtype": "compact_boundary",
                 "compact_metadata": {"pre_tokens": 9, "post_tokens": 1}})),
-            // A command that goes on in the background, away from its parent, and keeps its output open.
+            // A command that goes on in the background, away from its parent.
             ("linger", file) => {
                 let mut cmd = again("fake::linger");
-                cmd.env("FAKE_FILE", file).stdin(Stdio::null()).stdout(Stdio::null());
+                cmd.env("FAKE_FILE", file).stdin(Stdio::null()); // it keeps both outputs open
                 #[cfg(unix)]
                 std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
                 cmd.spawn().unwrap();

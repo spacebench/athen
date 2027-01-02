@@ -4,7 +4,10 @@
 //! On Linux, each program gets a mark in its environment, which its commands inherit. On Windows, it is in
 //! a job, and so are its commands; Windows itself stops them if Athen crashes.
 use crate::Result;
+use std::io::Read;
 use std::process::{Child, Command};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::Duration;
 
 const MARK: &str = "ATHEN_TURN";
 
@@ -53,6 +56,47 @@ impl Processes {
         self.jobs.lock().unwrap().clear();
         #[cfg(target_os = "linux")]
         linux::stop(|mark| mark.strip_prefix(&self.run).is_some_and(|rest| rest.starts_with('/')));
+    }
+}
+
+/// What a program says, until it ends. Its pipe alone is not enough to know that: a command left in the
+/// background can keep it open for hours.
+pub struct Output<'a> {
+    chunks: Receiver<Vec<u8>>,
+    chunk: Vec<u8>,
+    over: &'a dyn Fn() -> bool,
+}
+
+impl<'a> Output<'a> {
+    /// `over` says if the program has ended.
+    pub fn new(mut pipe: impl Read + Send + 'static, over: &'a dyn Fn() -> bool) -> Self {
+        let (send, chunks) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buffer = vec![0; 64 * 1024];
+            while let Ok(n @ 1..) = pipe.read(&mut buffer) {
+                if send.send(buffer[..n].to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { chunks, chunk: vec![], over }
+    }
+}
+
+impl Read for Output<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        while self.chunk.is_empty() {
+            let over = (self.over)(); // before the wait: what it said at the very end is still to come
+            match self.chunks.recv_timeout(Duration::from_millis(300)) {
+                Ok(chunk) => self.chunk = chunk,
+                Err(RecvTimeoutError::Timeout) if !over => {}
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = buffer.len().min(self.chunk.len());
+        buffer[..n].copy_from_slice(&self.chunk[..n]);
+        self.chunk.drain(..n);
+        Ok(n)
     }
 }
 
