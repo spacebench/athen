@@ -22,18 +22,14 @@ pub trait Store: Send + Sync {
     /// Oldest first: 'general', then the others.
     fn channels(&self) -> Result<Vec<String>>;
 
-    /// Take every pending message of one session that is not already working, in a channel
-    /// where fewer than `max` deliveries were handled since the user's last message there, and
-    /// fewer than `total` in the project since the user's last message anywhere.
-    fn claim(&self, max: i64, total: i64) -> Result<Option<(Session, Vec<Message>)>>;
+    /// Take every pending message of one session that is not already working.
+    fn claim(&self) -> Result<Option<(Session, Vec<Message>)>>;
     /// Close the deliveries taken by `claim`.
     fn finish(&self, s: &Session, ok: bool) -> Result<()>;
     /// Put back deliveries interrupted by a shutdown; returns how many are now pending.
     fn recover(&self) -> Result<i64>;
     /// The sessions at work: agent and channel.
     fn working(&self) -> Result<Vec<(String, String)>>;
-    /// Deliveries already handled since the user's last message, in a channel or in all of them.
-    fn wakeups_since_user(&self, channel: Option<&str>) -> Result<i64>;
 
     /// Keep the id the harness gave to a session, to resume it.
     fn set_session(&self, s: &Session, id: &str) -> Result<()>;
@@ -236,7 +232,7 @@ impl Store for Sqlite {
         Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn claim(&self, max: i64, total: i64) -> Result<Option<(Session, Vec<Message>)>> {
+    fn claim(&self) -> Result<Option<(Session, Vec<Message>)>> {
         let mut db = self.db();
         let tx = db.transaction()?;
         let found = tx
@@ -246,13 +242,9 @@ impl Store for Sqlite {
              LEFT JOIN sessions s ON s.agent = d.agent AND s.channel = d.channel
              WHERE d.status = 'pending'
              AND NOT EXISTS (SELECT 1 FROM {ALL} WHERE agent = d.agent AND channel = d.channel AND status = 'running')
-             AND (SELECT count(*) FROM {ALL} WHERE channel = d.channel AND status <> 'pending' AND id >
-                  (SELECT coalesce(max(id), 0) FROM messages WHERE channel = d.channel AND sender = 'user')) < ?1
-             AND (SELECT count(*) FROM {ALL} WHERE status <> 'pending' AND id >
-                  (SELECT coalesce(max(id), 0) FROM messages WHERE sender = 'user')) < ?2
              ORDER BY d.id LIMIT 1"
             ))?
-            .query_map([max, total], |r| {
+            .query_map([], |r| {
                 Ok(Session {
                     agent: Agent {
                         slug: r.get(0)?,
@@ -304,17 +296,6 @@ impl Store for Sqlite {
         let db = self.db();
         let mut stmt = db.prepare(&format!("SELECT DISTINCT agent, channel FROM {ALL} WHERE status = 'running'"))?;
         Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
-    }
-
-    fn wakeups_since_user(&self, channel: Option<&str>) -> Result<i64> {
-        Ok(self.db().query_row(
-            &format!(
-                "SELECT count(*) FROM {ALL} WHERE (?1 IS NULL OR channel = ?1) AND status <> 'pending' AND id >
-             (SELECT coalesce(max(id), 0) FROM messages WHERE (?1 IS NULL OR channel = ?1) AND sender = 'user')"
-            ),
-            [channel],
-            |r| r.get(0),
-        )?)
     }
 
     fn set_session(&self, s: &Session, id: &str) -> Result<()> {

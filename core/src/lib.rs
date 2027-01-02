@@ -26,10 +26,6 @@ pub const GENERAL: &str = "general";
 const BAD_CHANNEL: &str = "a channel's name is made of letters, digits, - and _";
 /// The human's name on the bus.
 pub const USER: &str = "user";
-/// Agents stop waking each other in a channel after this many times, until the user writes there.
-pub const MAX_WAKEUPS: i64 = 30;
-/// The same for the whole project: agents can open channels, so the other limit is not enough.
-pub const MAX_TOTAL: i64 = 100;
 
 #[derive(Clone, Default, Debug)]
 pub struct Agent {
@@ -253,13 +249,6 @@ impl Athen {
         self.paused.load(SeqCst)
     }
 
-    /// True when the agents woke each other up too many times since the user's last message, in
-    /// this channel or in the whole project.
-    pub fn exhausted(&self, channel: &str) -> Result<bool> {
-        Ok(self.store.wakeups_since_user(Some(channel))? >= MAX_WAKEUPS
-            || self.store.wakeups_since_user(None)? >= MAX_TOTAL)
-    }
-
     /// Stop the agents at work. Their messages are delivered again next time.
     pub fn close(&self) {
         self.paused.store(true, SeqCst);
@@ -277,7 +266,7 @@ impl Athen {
     /// thread calls it, each time something may have changed.
     fn dispatch(self: &Arc<Self>) {
         while !self.paused() {
-            let Ok(Some((session, messages))) = self.store.claim(MAX_WAKEUPS, MAX_TOTAL) else { break };
+            let Ok(Some((session, messages))) = self.store.claim() else { break };
             (self.on_change)();
             let athen = self.clone();
             std::thread::spawn(move || {
@@ -445,13 +434,13 @@ mod tests {
     fn a_busy_session_gets_its_waiting_messages_together() {
         let s = store();
         s.post(GENERAL, GENERAL, USER, "one", &louis()).unwrap();
-        let (session, messages) = s.claim(9, 99).unwrap().unwrap();
+        let (session, messages) = s.claim().unwrap().unwrap();
         assert_eq!(messages.len(), 1);
         s.post(GENERAL, GENERAL, "marie", "two", &louis()).unwrap();
         s.post(GENERAL, GENERAL, "marie", "three", &louis()).unwrap();
-        assert!(s.claim(9, 99).unwrap().is_none(), "louis is working");
+        assert!(s.claim().unwrap().is_none(), "louis is working");
         s.finish(&session, true).unwrap();
-        assert_eq!(s.claim(9, 99).unwrap().unwrap().1.len(), 2);
+        assert_eq!(s.claim().unwrap().unwrap().1.len(), 2);
         assert_eq!(s.recover().unwrap(), 2);
     }
 
@@ -460,8 +449,8 @@ mod tests {
         let s = store();
         s.post(GENERAL, GENERAL, USER, "one", &louis()).unwrap();
         s.post("invoices", "invoices", USER, "two", &louis()).unwrap();
-        let (general, _) = s.claim(9, 99).unwrap().unwrap();
-        let (invoices, messages) = s.claim(9, 99).unwrap().unwrap();
+        let (general, _) = s.claim().unwrap().unwrap();
+        let (invoices, messages) = s.claim().unwrap().unwrap();
         assert_eq!((general.channel.as_str(), invoices.channel.as_str()), (GENERAL, "invoices"));
         assert_eq!(messages[0].text, "two");
         s.set_session(&general, "g").unwrap();
@@ -476,37 +465,7 @@ mod tests {
         assert!(s.entries("louis", "invoices").unwrap().is_empty());
         assert_eq!(s.messages("invoices").unwrap().len(), 1);
         s.post(GENERAL, GENERAL, USER, "three", &louis()).unwrap();
-        assert_eq!(s.claim(9, 99).unwrap().unwrap().0.id.as_deref(), Some("g"), "the other session goes on");
-    }
-
-    #[test]
-    fn the_limit_of_wakeups_is_per_channel() {
-        let s = store();
-        for channel in [GENERAL, "invoices"] {
-            s.post(channel, channel, USER, "go", &[]).unwrap();
-        }
-        s.post(GENERAL, GENERAL, "marie", "one", &louis()).unwrap();
-        s.finish(&s.claim(1, 99).unwrap().unwrap().0, true).unwrap();
-        s.post(GENERAL, GENERAL, "marie", "two", &louis()).unwrap();
-        assert!(s.claim(1, 99).unwrap().is_none());
-        s.post("invoices", "invoices", "marie", "one", &louis()).unwrap();
-        assert_eq!(s.claim(1, 99).unwrap().unwrap().0.channel, "invoices");
-        s.post(GENERAL, GENERAL, USER, "go on", &[]).unwrap();
-        assert_eq!(s.claim(1, 99).unwrap().unwrap().0.channel, GENERAL);
-    }
-
-    #[test]
-    fn there_is_a_limit_for_the_whole_project() {
-        let s = store();
-        s.post(GENERAL, GENERAL, USER, "go", &[]).unwrap();
-        for channel in ["a", "b"] {
-            s.post(channel, GENERAL, "marie", "go", &louis()).unwrap();
-            s.finish(&s.claim(9, 2).unwrap().unwrap().0, true).unwrap();
-        }
-        s.post("c", GENERAL, "marie", "go", &louis()).unwrap();
-        assert!(s.claim(9, 2).unwrap().is_none());
-        s.post(GENERAL, GENERAL, USER, "go on", &[]).unwrap();
-        assert_eq!(s.claim(9, 2).unwrap().unwrap().0.channel, "c");
+        assert_eq!(s.claim().unwrap().unwrap().0.id.as_deref(), Some("g"), "the other session goes on");
     }
 
     #[test]

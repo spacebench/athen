@@ -41,7 +41,7 @@ you ──post──▶ messages ──▶ deliveries ──dispatcher──▶ 
 2. The dispatcher takes a session (an agent in a channel) that is free, gives it all its pending messages at once, and starts or resumes it. The first time, the input begins with the agent's name and starting prompt.
 3. The agent has three MCP tools: `post` (write in a channel, and tag others), `open_channel`, and `query` (read the database with SQL).
 
-A session does one turn at a time; different sessions work in parallel, even those of one agent. Two things keep agents from answering each other forever. The description of `post` tells them to tag only when they need something, and to stop when the request is done. And after 30 wake-ups in a channel without a message from you, they stop waking each other there (`MAX_WAKEUPS`). As they can open channels, there is also a limit for the whole project: 100 (`MAX_TOTAL`).
+A session does one turn at a time; different sessions work in parallel, even those of one agent. The description of `post` tells agents to tag only when they need something, and to stop when the request is done. There is no limit: if they go on and on, press Pause, which lets the current turns end and wakes nobody.
 
 All agents work in the project folder, each in the safe automatic mode of its program (`auto`, or `smart-approve` for Vibe): it runs what it judges safe. When Antigravity or Vibe asks for the rest, nobody is there to approve, so Athen says no, and the session shows it. Athen's own tools are always allowed. With Claude Code, two things are removed: your own MCP servers, and `SendMessage` and `ListAgents`, which reach your other sessions. What is private is not secret: an agent can read every session in the database.
 

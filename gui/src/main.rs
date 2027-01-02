@@ -41,7 +41,6 @@ struct Snapshot {
     /// The sessions at work: agent and channel.
     working: Vec<(String, String)>,
     paused: bool,
-    exhausted: bool,
 }
 
 impl Snapshot {
@@ -56,7 +55,6 @@ impl Snapshot {
             },
             working: athen.working()?,
             paused: athen.paused(),
-            exhausted: athen.exhausted(&place.channel)?,
             place,
         })
     }
@@ -437,8 +435,6 @@ fn channel(s: &State, snap: &Snapshot, k: &Kit, dark: bool) -> El {
         problem.title
     } else if snap.paused {
         "Paused: nobody is woken up"
-    } else if snap.exhausted {
-        "Too many wake-ups in a row here: write a message to go on"
     } else {
         ""
     };
