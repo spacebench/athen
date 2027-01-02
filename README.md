@@ -5,8 +5,7 @@ A minimal multi-agent system: agents that tag each other on a message bus. There
 - An **agent** is a name, a harness (Claude Code, Antigravity or Mistral Vibe), a model, an effort and a starting prompt. One team can mix them.
 - A **channel** is a name on a message. `general` is always there; a new subject is a new channel.
 - A **tag**, `@louis`, wakes Louis up in the channel of the message. He has a separate session in each channel, which begins with his starting prompt and only knows what happened there.
-
-* Sessions are **private**: the others only see what an agent posts.
+- Sessions are **private**: the others only see what an agent posts.
 
 ## Run
 
