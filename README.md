@@ -55,5 +55,3 @@ Everything is kept in `.athen/` in the project folder.
 | `gui/src/main.rs` | the window, made with [Rune](https://github.com/anomalyco/rune) |
 
 Another interface only needs `core`: see `core/examples/two_agents.rs`, which has no window.
-
-Rust and Markdown are formatted at each commit, once you have run `git config core.hooksPath .githooks` (the Markdown part needs Node).

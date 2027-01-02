@@ -1,0 +1,15 @@
+# Working on Athen
+
+The less, the better: no feature, option or layer that nobody asked for.
+
+Before each commit, format and test:
+
+```bash
+cargo fmt
+npx --yes prettier@3.10.3 --write '*.md'
+cargo test --workspace
+```
+
+Never cut lines inside a Markdown paragraph. `RELEASE.md` is the text of the release page, which shows every line break.
+
+A release is a pushed tag (`v0.2.0`), made only when the user asks: update `version` in `Cargo.toml` and `RELEASE.md` first.
