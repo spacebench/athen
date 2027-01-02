@@ -27,7 +27,7 @@ cargo build --release -p athen-gui
 
 ## Channels opened by agents
 
-You and the agents open channels the same way. Nothing tells them when to: it comes from the starting prompts. In our tests, agents stayed in one channel by default; with "You keep each subject in its own channel", they opened one for each job, and worked there with fresh contexts. Say also where to report, for example "When a subject is settled, write one line about it in #general": they often do, not always.
+You and the agents open channels the same way. The tool only says what it does, and in our tests so far no agent used it on its own. If you want one to, say when in its starting prompt, for example "Open a channel when a task is important".
 
 ## How it works
 
@@ -41,7 +41,7 @@ you ──post──▶ messages ──▶ deliveries ──dispatcher──▶ 
 2. The dispatcher takes a session (an agent in a channel) that is free, gives it all its pending messages at once, and starts or resumes it. The first time, the input begins with the agent's name and starting prompt.
 3. The agent has three MCP tools: `post` (write in its channel or another one, and tag others), `open_channel`, and `query` (read the database with SQL).
 
-A session does one turn at a time; different sessions work in parallel, even those of one agent. Two things keep agents from answering each other forever. The description of `post` tells them to tag only when they need something, to conclude without the @, and to stop when the request is done. And after 30 wake-ups in a channel without a message from you, they stop waking each other there (`MAX_WAKEUPS`). As they can open channels, there is also a limit for the whole project: 100 (`MAX_TOTAL`).
+A session does one turn at a time; different sessions work in parallel, even those of one agent. Two things keep agents from answering each other forever. The description of `post` tells them to tag only when they need something, and to stop when the request is done. And after 30 wake-ups in a channel without a message from you, they stop waking each other there (`MAX_WAKEUPS`). As they can open channels, there is also a limit for the whole project: 100 (`MAX_TOTAL`).
 
 All agents work in the project folder, each in the safe automatic mode of its program (`auto`, or `smart-approve` for Vibe): it runs what it judges safe. When Antigravity or Vibe asks for the rest, nobody is there to approve, so Athen says no, and the session shows it. Athen's own tools are always allowed. With Claude Code, two things are removed: your own MCP servers, and `SendMessage` and `ListAgents`, which reach your other sessions. What is private is not secret: an agent can read every session in the database.
 

@@ -10,6 +10,8 @@ npx --yes prettier@3.10.3 --write '*.md'
 cargo test --workspace
 ```
 
+The descriptions of the MCP tools stay neutral: what the tool does, not how to work. How an agent works goes in its starting prompt, which is the user's. A behaviour that a prompt asks for is not emergent.
+
 Try things with real Claude agents, in an empty folder with made-up data. Use Antigravity and Vibe only to test their own harness.
 
 Never cut lines inside a Markdown paragraph. `RELEASE.md` is the text of the release page, which shows every line break.
