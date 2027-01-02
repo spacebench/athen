@@ -23,9 +23,12 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     }
     athen.check_programs();
     println!("Athen is running at {}", athen.address());
-    loop {
-        std::thread::park();
-    }
+    // Ctrl+C, or the service manager: the agents are stopped too, with their commands.
+    let (stop, stopped) = std::sync::mpsc::channel();
+    ctrlc::set_handler(move || _ = stop.send(())).map_err(|e| e.to_string())?;
+    let _ = stopped.recv();
+    athen.close();
+    Ok(())
 }
 
 /// `athen key folder`: a new API key for the server of this project. It works at once, and the old
@@ -53,6 +56,12 @@ impl State {
             Ok(athen) => {
                 athen.check_programs();
                 let link = Link { address: athen.address().into(), key: athen.window_key().into() };
+                // Closed from a terminal or by the system, and not from its window.
+                let same = athen.clone();
+                let _ = ctrlc::set_handler(move || {
+                    same.close();
+                    std::process::exit(0);
+                });
                 self.close = Some(Box::new(move || athen.close()));
                 self.connect(link);
             }

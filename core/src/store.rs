@@ -1,6 +1,6 @@
 //! Where everything is kept. All the SQL of the project is in this file: to support another
 //! database (PostgreSQL...), implement `Store` for it.
-use crate::{Agent, Entry, Heartbeat, Message, Result, Session};
+use crate::{Agent, Entry, Failure, Heartbeat, Message, Result, Session};
 use rusqlite::{Connection, OpenFlags, limits::Limit, params, types::ValueRef};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -17,8 +17,8 @@ pub trait Store: Send + Sync {
     /// Add a message to a channel, which is created if needed, with one pending delivery per recipient. It
     /// takes its sender, its text, its origin and its heartbeat from `m`, and gives its id.
     fn post(&self, channel: &str, m: &Message, recipients: &[String]) -> Result<i64>;
-    /// The messages of a channel after the one with this id.
-    fn messages(&self, channel: &str, after: i64) -> Result<Vec<Message>>;
+    /// The messages of a channel after the one with this id; the last ones, if there are more than `limit`.
+    fn messages(&self, channel: &str, after: i64, limit: i64) -> Result<Vec<Message>>;
     /// Add a channel, if it does not exist.
     fn add_channel(&self, name: &str) -> Result<()>;
     /// Oldest first: 'general', then the others.
@@ -33,8 +33,10 @@ pub trait Store: Send + Sync {
 
     /// Take every pending message of one session that is not already working.
     fn claim(&self) -> Result<Option<(Session, Vec<Message>)>>;
-    /// Close the deliveries taken by `claim`.
-    fn finish(&self, s: &Session, ok: bool) -> Result<()>;
+    /// Close the deliveries taken by `claim`: `done`, `failed` or `stopped`, and why.
+    fn finish(&self, s: &Session, status: &str, why: &str) -> Result<()>;
+    /// The deliveries of a channel that are `failed` or `stopped`.
+    fn failures(&self, channel: &str) -> Result<Vec<Failure>>;
     /// Put back deliveries interrupted by a shutdown; returns how many are now pending.
     fn recover(&self) -> Result<i64>;
     /// The sessions at work: agent and channel.
@@ -46,7 +48,9 @@ pub trait Store: Send + Sync {
     /// The session must get its profile again with its next message, and why.
     fn refresh(&self, s: &Session, why: &str) -> Result<()>;
     fn add_entry(&self, s: &Session, kind: &str, text: &str) -> Result<()>;
-    fn entries(&self, agent: &str, channel: &str, after: i64) -> Result<Vec<Entry>>;
+    fn entries(&self, agent: &str, channel: &str, after: i64, limit: i64) -> Result<Vec<Entry>>;
+    /// The agents that have a session in a channel.
+    fn present(&self, channel: &str) -> Result<Vec<String>>;
     /// Forget a session, unless it is working; says whether it was done.
     fn reset(&self, agent: &str, channel: &str) -> Result<bool>;
 }
@@ -84,7 +88,8 @@ CREATE TABLE IF NOT EXISTS heartbeats ( -- messages posted again and again
 CREATE TABLE IF NOT EXISTS deliveries ( -- one row per agent tagged in a message
   message_id INTEGER NOT NULL REFERENCES messages(id),
   agent TEXT NOT NULL REFERENCES agents(slug),
-  status TEXT NOT NULL DEFAULT 'pending', -- pending, running, done, failed
+  status TEXT NOT NULL DEFAULT 'pending', -- pending, running, done, failed, stopped (by the user)
+  why TEXT NOT NULL DEFAULT '', -- if it failed
   PRIMARY KEY (message_id, agent)
 );
 CREATE TABLE IF NOT EXISTS sessions ( -- each agent has one session per channel
@@ -155,6 +160,13 @@ impl Sqlite {
         if db.prepare("SELECT compaction FROM agents").is_err() {
             db.execute_batch("ALTER TABLE agents ADD COLUMN compaction TEXT NOT NULL DEFAULT 'auto'")?;
         }
+        if db.prepare("SELECT why FROM deliveries").is_err() {
+            db.execute_batch("ALTER TABLE deliveries ADD COLUMN why TEXT NOT NULL DEFAULT ''")?;
+        }
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS messages_by_channel ON messages (channel, id);
+             CREATE INDEX IF NOT EXISTS events_by_session ON session_events (agent, channel, id);",
+        )?;
         Ok(Self { path: path.into(), db: Mutex::new(db) })
     }
 
@@ -255,12 +267,13 @@ impl Store for Sqlite {
         Ok(id)
     }
 
-    fn messages(&self, channel: &str, after: i64) -> Result<Vec<Message>> {
+    fn messages(&self, channel: &str, after: i64, limit: i64) -> Result<Vec<Message>> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT id, sender, text, created_at, origin, heartbeat FROM messages WHERE channel = ? AND id > ? ORDER BY id",
+            "SELECT * FROM (SELECT id, sender, text, datetime(created_at, 'localtime'), origin, heartbeat FROM messages
+             WHERE channel = ? AND id > ? ORDER BY id DESC LIMIT ?) ORDER BY id",
         )?;
-        Ok(stmt.query_map(params![channel, after], message)?.collect::<rusqlite::Result<_>>()?)
+        Ok(stmt.query_map(params![channel, after, limit], message)?.collect::<rusqlite::Result<_>>()?)
     }
 
     fn add_channel(&self, name: &str) -> Result<()> {
@@ -343,11 +356,23 @@ impl Store for Sqlite {
         Ok(Some((session, messages)))
     }
 
-    fn finish(&self, s: &Session, ok: bool) -> Result<()> {
+    fn failures(&self, channel: &str) -> Result<Vec<Failure>> {
+        let db = self.db();
+        let mut stmt = db.prepare(&format!(
+            "SELECT message_id, agent, status = 'stopped', why FROM {ALL}
+             WHERE channel = ? AND status IN ('failed', 'stopped') ORDER BY message_id"
+        ))?;
+        let failure = |r: &rusqlite::Row| {
+            Ok(Failure { message: r.get(0)?, agent: r.get(1)?, stopped: r.get(2)?, why: r.get(3)? })
+        };
+        Ok(stmt.query_map([channel], failure)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn finish(&self, s: &Session, status: &str, why: &str) -> Result<()> {
         self.db().execute(
-            "UPDATE deliveries SET status = ? WHERE agent = ? AND status = 'running'
+            "UPDATE deliveries SET status = ?, why = ? WHERE agent = ? AND status = 'running'
                            AND message_id IN (SELECT id FROM messages WHERE channel = ?)",
-            [if ok { "done" } else { "failed" }, &s.agent.slug, &s.channel],
+            [status, why, &s.agent.slug, &s.channel],
         )?;
         Ok(())
     }
@@ -386,13 +411,23 @@ impl Store for Sqlite {
         Ok(())
     }
 
-    fn entries(&self, agent: &str, channel: &str, after: i64) -> Result<Vec<Entry>> {
+    fn present(&self, channel: &str) -> Result<Vec<String>> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT id, kind, text FROM session_events WHERE agent = ? AND channel = ? AND id > ? ORDER BY id",
+            "SELECT slug FROM agents
+             WHERE EXISTS (SELECT 1 FROM session_events WHERE agent = slug AND channel = ?) ORDER BY agents.rowid",
+        )?;
+        Ok(stmt.query_map([channel], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn entries(&self, agent: &str, channel: &str, after: i64, limit: i64) -> Result<Vec<Entry>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT * FROM (SELECT id, kind, text FROM session_events
+             WHERE agent = ? AND channel = ? AND id > ? ORDER BY id DESC LIMIT ?) ORDER BY id",
         )?;
         Ok(stmt
-            .query_map(params![agent, channel, after], |r| {
+            .query_map(params![agent, channel, after, limit], |r| {
                 Ok(Entry { id: r.get(0)?, kind: r.get(1)?, text: r.get(2)? })
             })?
             .collect::<rusqlite::Result<_>>()?)

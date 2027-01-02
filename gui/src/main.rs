@@ -1,5 +1,6 @@
-//! The window: the agents and the channels on the left, a channel's messages in the middle, and
-//! on the right the private session, in that channel, of the agent that is selected.
+//! The window. On the left, where to go: the channels, and the page of the agents. In the middle, that
+//! channel or that page. On the right, only if asked: in a channel, the private session of an agent, or
+//! the heartbeats.
 //!
 //! It is a client: it only talks to a server, with `link`.
 //!
@@ -11,7 +12,7 @@
 mod link;
 mod server;
 
-use athen_api::{AUTO, Action, Agent, Choice, Choices, Entry, GENERAL, Heartbeat, Look, Problem, View};
+use athen_api::{AUTO, Action, Agent, Choice, Choices, Entry, Failure, GENERAL, Heartbeat, Look, Problem, View};
 use link::Link;
 use rune::{
     App, AppHandle, AppSpec, Color, Cx, El, PopupMenuRequest, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text,
@@ -29,6 +30,12 @@ use std::sync::atomic::AtomicU64;
 /// demand this many characters.
 const LINES: usize = 3;
 const SHOWN: usize = 20_000;
+
+/// How many messages and entries come first, and each time older ones are asked.
+const PART: i64 = 100;
+
+/// The width that three columns need.
+const ROOM: f32 = 1000.0;
 
 /// What the window shows: a channel, perhaps an agent's session in it, and what the server said.
 struct Shown {
@@ -48,6 +55,11 @@ impl Shown {
     fn works(&self, slug: &str) -> bool {
         self.working.iter().any(|(a, c)| a == slug && *c == self.channel)
     }
+
+    /// The heartbeats of this channel.
+    fn beats(&self) -> impl Iterator<Item = &Heartbeat> {
+        self.heartbeats.iter().filter(|h| h.channel == self.channel)
+    }
 }
 
 /// The project that is open, and the connection to its server.
@@ -61,6 +73,10 @@ struct Project {
 struct State {
     handle: AppHandle<State>,
     project: Option<Project>,
+    /// The page of the agents is open, on one of them; if not, a channel is.
+    team: Option<String>,
+    /// How many messages and entries are asked at most.
+    parts: [i64; 2],
     /// Stops the server that is in this program, if there is one.
     close: Option<Box<dyn Fn()>>,
     /// Why the server does not answer any more.
@@ -79,8 +95,9 @@ struct State {
     notice: String,
     /// The right-click menu (Copy, Paste...), where the system does not draw it: on Linux.
     menu: Option<PopupMenuRequest>,
+    /// The new agent, on the page of the agents.
     form: Option<Form>,
-    /// The panel with the heartbeats of the channel, where a new one is written.
+    /// The heartbeats of the channel are open, with the new one being written.
     heartbeats: Option<Beat>,
     /// The form's menus: harness, model, effort.
     menus: [SelectState; 3],
@@ -132,7 +149,11 @@ impl Form {
 impl State {
     fn connect(&mut self, link: Link) {
         let project = Project { link, turn: Arc::default(), shown: None };
-        project.link.follow(&self.handle, &project.turn, Look { channel: GENERAL.into(), ..Look::default() });
+        project.link.follow(
+            &self.handle,
+            &project.turn,
+            Look { channel: GENERAL.into(), messages: PART, ..Look::default() },
+        );
         self.project = Some(project);
     }
 
@@ -145,6 +166,7 @@ impl State {
         if let (false, Some(had)) = (whole, project.shown.take()) {
             view.messages.splice(0..0, had.view.messages);
             view.entries.splice(0..0, had.view.entries);
+            (view.older_messages, view.older_entries) = (had.view.older_messages, had.view.older_entries);
         }
         project.shown = Some(Shown { channel, agent, view });
     }
@@ -167,22 +189,61 @@ impl State {
 
     fn look(&mut self, channel: String, agent: Option<String>) {
         self.resetting = None;
+        let [messages, entries] = self.parts;
         if let Some(project) = &self.project {
-            project.link.follow(&self.handle, &project.turn, Look { channel, agent, ..Look::default() });
+            let look = Look { channel, agent, messages, entries, ..Look::default() };
+            project.link.follow(&self.handle, &project.turn, look);
         }
     }
 
+    /// Open the session of an agent in this channel, or none.
     fn select(&mut self, slug: Option<String>) {
         let Some(shown) = self.shown() else { return };
-        self.look(shown.channel.clone(), slug);
+        let channel = shown.channel.clone();
+        self.heartbeats = None;
+        self.parts[1] = PART;
+        self.look(channel, slug);
     }
 
     fn enter(&mut self, channel: String) {
-        let Some(shown) = self.shown() else { return };
-        let agent = shown.agent.clone();
+        self.team = None;
+        self.form = None;
+        self.heartbeats = None;
+        self.parts = [PART; 2];
         self.notice.clear();
         self.draft.focused = true;
+        self.look(channel, None);
+    }
+
+    /// Ask for older messages (0), or older entries of the session (1).
+    fn older(&mut self, which: usize) {
+        let Some(shown) = self.shown() else { return };
+        let (channel, agent) = (shown.channel.clone(), shown.agent.clone());
+        self.parts[which] += PART;
         self.look(channel, agent);
+    }
+
+    fn open_team(&mut self) {
+        let first = self.shown().and_then(|s| s.agents.first()).map(|a| a.slug.clone());
+        self.team = Some(first.unwrap_or_default());
+        if self.shown().is_some_and(|s| s.agents.is_empty()) {
+            self.new_agent();
+        }
+    }
+
+    fn open_heartbeats(&mut self) {
+        let open = self.heartbeats.is_some();
+        self.select(None);
+        self.heartbeats = (!open).then(Beat::default);
+    }
+
+    fn stop(&mut self, agent: String) {
+        let Some(shown) = self.shown() else { return };
+        self.act(Action::Stop { agent, channel: shown.channel.clone() }, |s, answer| {
+            if let Err(e) = answer {
+                s.notice = e;
+            }
+        });
     }
 
     fn add_channel(&mut self) {
@@ -256,8 +317,10 @@ impl State {
     }
 
     fn new_agent(&mut self) {
-        self.form = Some(Form::new());
-        self.choose_harness(None);
+        if self.harnesses().next().is_some() {
+            self.form = Some(Form::new());
+            self.choose_harness(None);
+        }
     }
 
     /// The problem that matters here: of an agent of the project, or Claude's when nothing works.
@@ -279,8 +342,12 @@ impl State {
             compaction: form.compaction.text.trim().to_lowercase(),
             prompt: form.prompt.text.trim().into(),
         };
+        let slug = agent.slug.clone();
         self.act(Action::AddAgent(agent), |s, answer| match answer {
-            Ok(_) => s.form = None,
+            Ok(_) => {
+                s.form = None;
+                s.team = Some(slug);
+            }
             Err(e) => {
                 if let Some(form) = &mut s.form {
                     form.error = Some(e);
@@ -295,20 +362,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = &Kit::neutral(dark);
     let Some(snap) = s.shown() else { return start(s, k) };
     let mut layer = vec![];
-    let mut body = row()
-        .w_full()
-        .h_full()
-        .fill(k.c.page)
-        .child(sidebar(s, snap, k, dark).key("sidebar"))
-        .child(channel(s, snap, k, dark).key("channel-pane"));
-    if let Some(slug) = &snap.agent {
-        body = body.child(session(s, snap, slug, k, dark).key("session-pane"));
-    }
-    if let Some(form) = &s.form {
-        form_dialog(s, form, k, dark, &mut layer);
-    }
-    if let Some(beat) = &s.heartbeats {
-        heartbeats_dialog(beat, snap, k, dark, &mut layer);
+    let mut body =
+        row().w_full().h_full().fill(k.c.page).child(sidebar(s, snap, k, dark).key("sidebar")).child(edge(k));
+    if let Some(slug) = &s.team {
+        body = body.child(team(s, snap, slug, k, dark, &mut layer).key("team"));
+    } else {
+        let aside = match (&s.heartbeats, &snap.agent) {
+            (Some(beat), _) => Some(heartbeats(beat, snap, k, dark).key("heartbeats-pane")),
+            (None, Some(slug)) => Some(session(s, snap, slug, k, dark).key("session-pane")),
+            (None, None) => None,
+        };
+        // In a small window, what is on the right takes the place of the channel.
+        body = match aside {
+            Some(aside) if cx.window_width() < ROOM => body.child(aside.grow(1.0)),
+            Some(aside) => body.child(channel(s, snap, k, dark)).child(edge(k)).child(aside.w(400.0)),
+            None => body.child(channel(s, snap, k, dark)),
+        };
     }
     if let (true, Some(project)) = (s.server, &s.project) {
         server_dialog(&project.link, k, &mut layer);
@@ -394,34 +463,50 @@ fn problem(p: &Problem, copied: bool, k: &Kit) -> El {
         .child(words(&p.then))
 }
 
-fn sidebar(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
-    let title = |label: &str| text(label).font(k.ty.small_medium).color(k.c.text_faint).px(8.0);
-    let dot = |on: bool| el().size(8.0, 8.0).radius(4.0).fill(if on { k.c.success.fg } else { k.c.border_base });
-    let item = |key: String, on: bool| {
-        col()
-            .key(key)
-            .role("button")
-            .focusable(true)
-            .w_full()
-            .px(8.0)
-            .py(6.0)
-            .gap(2.0)
-            .radius(6.0)
-            .fill(if on { k.c.layer_03 } else { k.c.layer_01 })
-            .hover(k.c.hover)
-    };
-    let line = |name: El, on: bool| {
-        row().w_full().gap(8.0).items_center().child(name.font(k.ty.ui_medium).grow(1.0).truncate()).child(dot(on))
-    };
+/// Something works there.
+fn dot(k: &Kit) -> El {
+    el().size(8.0, 8.0).radius(4.0).fill(k.c.success.fg)
+}
 
+/// The line between two columns.
+fn edge(k: &Kit) -> El {
+    el().w(1.0).h_full().fill(k.c.border_base)
+}
+
+/// The background of what is selected, or stands out.
+fn soft(dark: bool) -> Color {
+    if dark { oklch(0.32, 0.005, 270.0) } else { oklch(0.915, 0.004, 270.0) }
+}
+
+/// A line to press in a list.
+fn item(key: String, label: String, on: bool, k: &Kit, dark: bool) -> El {
+    col()
+        .key(key)
+        .label(label)
+        .role("button")
+        .focusable(true)
+        .w_full()
+        .px(8.0)
+        .py(6.0)
+        .gap(2.0)
+        .radius(6.0)
+        .fill(if on { soft(dark) } else { k.c.page })
+        .hover(k.c.hover)
+}
+
+fn sidebar(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
+    let line = |name: String, end: Option<El>| {
+        let name = text(name).font(k.ty.ui_medium).color(k.c.text_base).grow(1.0).truncate();
+        row().w_full().gap(8.0).items_center().child(name).children(end)
+    };
     let mut channels =
-        col().key("channels").w_full().grow(1.0).min_h(200.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
+        col().key("channels").w_full().shrink().min_h(0.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
     for c in &snap.channels {
-        let (name, on) = (c.clone(), *c == snap.channel);
+        let (name, on) = (c.clone(), s.team.is_none() && *c == snap.channel);
+        let works = snap.working.iter().any(|(_, w)| w == c);
         channels = channels.child(
-            item(format!("channel-{c}"), on)
-                .label(format!("Channel {c}"))
-                .child(line(text(format!("# {c}")).color(k.c.text_base), snap.working.iter().any(|(_, w)| w == c)))
+            item(format!("channel-{c}"), format!("Channel {c}"), on, k, dark)
+                .child(line(format!("# {c}"), works.then(|| dot(k))))
                 .on_press(move |s: &mut State| s.enter(name.clone())),
         );
     }
@@ -433,54 +518,121 @@ fn sidebar(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
         .on_submit(|s: &mut State, _: &mut Tx| s.add_channel())
         .build(k)
         .key("new-channel");
-
-    let mut agents =
-        col().key("agents").w_full().shrink().min_h(48.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
-    for a in &snap.agents {
-        let (slug, on) = (a.slug.clone(), snap.agent.as_ref() == Some(&a.slug));
-        let about = format!("{} · {} · {}", a.harness, a.model, a.effort);
-        agents = agents.child(
-            item(format!("agent-{slug}"), on)
-                .label(format!("Session of {slug}"))
-                .child(line(text(format!("@{slug}")).color(hue(&slug, dark)), snap.works(&slug)))
-                .child(text(about).font(k.ty.small).color(k.c.text_muted).truncate())
-                .on_press(move |s: &mut State| s.select((!on).then(|| slug.clone()))),
-        );
-    }
+    let count = text(snap.agents.len().to_string()).font(k.ty.small).color(k.c.text_faint);
+    let pause = snap.paused;
     col()
-        .w(220.0)
+        .w(210.0)
         .h_full()
         .padding(12.0)
-        .gap(10.0)
+        .gap(8.0)
         .fill(k.c.layer_01)
+        .child(text(snap.project.clone()).font(k.ty.body_medium).color(k.c.text_base).px(8.0).pb(6.0).truncate())
+        .child(channels)
+        .child(new)
+        .child(el().grow(1.0))
         .child(
-            row()
-                .w_full()
-                .items_center()
-                .child(
-                    text(snap.project.clone()).font(k.ty.body_medium).color(k.c.text_base).px(8.0).grow(1.0).truncate(),
-                )
-                .child(
-                    Button::new("Server")
-                        .variant(ButtonVariant::GhostMuted)
-                        .on_press(|s: &mut State| s.server = true)
-                        .build(k)
-                        .key("server"),
-                ),
+            item("open-team".into(), "Agents".into(), s.team.is_some(), k, dark)
+                .child(line("Agents".into(), Some(count)))
+                .on_press(|s: &mut State| s.open_team()),
         )
-        .child(title("Agents"))
-        .child(agents)
         .child(
+            item("server".into(), "Server".into(), false, k, dark)
+                .child(line("Server".into(), None))
+                .on_press(|s: &mut State| s.server = true),
+        )
+        .child(
+            Button::new(if pause { "Resume the agents" } else { "Pause the agents" })
+                .variant(if pause { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                .on_press(move |s: &mut State| s.act(Action::Pause(!pause), |_, _| {}))
+                .build(k)
+                .key("pause"),
+        )
+}
+
+/// The page of the agents: who they are, whatever the channel.
+fn team(s: &State, snap: &Shown, slug: &str, k: &Kit, dark: bool, layer: &mut Vec<El>) -> El {
+    let mut list = col()
+        .key("agents")
+        .w(240.0)
+        .h_full()
+        .padding(12.0)
+        .gap(2.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(text("Agents").font(k.ty.body_medium).color(k.c.text_base).px(8.0).pb(6.0));
+    for a in &snap.agents {
+        let (name, on) = (a.slug.clone(), s.form.is_none() && a.slug == slug);
+        let works = snap.working.iter().any(|(w, _)| *w == a.slug);
+        let title = text(format!("@{name}")).font(k.ty.ui_medium).color(hue(&name, dark)).grow(1.0).truncate();
+        let about = format!("{} · {} · {}", a.harness, a.model, a.effort);
+        list = list.child(
+            item(format!("agent-{name}"), format!("Agent {name}"), on, k, dark)
+                .child(row().w_full().gap(8.0).items_center().child(title).children(works.then(|| dot(k))))
+                .child(text(about).font(k.ty.small).color(k.c.text_muted).truncate())
+                .on_press(move |s: &mut State| {
+                    s.form = None;
+                    s.team = Some(name.clone());
+                }),
+        );
+    }
+    list = list.child(
+        el().pt(8.0).px(8.0).child(
             Button::new("Add an agent")
                 .variant(ButtonVariant::Neutral)
                 .disabled(s.harnesses().next().is_none())
                 .on_press(|s: &mut State| s.new_agent())
                 .build(k)
                 .key("add-agent"),
+        ),
+    );
+    let page = col().grow(1.0).min_w(0.0).h_full().padding(20.0).gap(16.0).scroll(ScrollSpec { stick_bottom: false });
+    let page = match (&s.form, snap.agents.iter().find(|a| a.slug == slug)) {
+        (Some(form), _) => page.key("new-agent").child(agent_form(s, form, k, dark, layer)),
+        (None, Some(agent)) => page.key(format!("profile-{slug}")).child(profile(snap, agent, k, dark)),
+        (None, None) => page.key("nobody").children(s.problem().map(|p| problem(p, s.copied, k))),
+    };
+    row().grow(1.0).min_w(0.0).h_full().child(list).child(edge(k)).child(page)
+}
+
+/// All that makes an agent.
+fn profile(snap: &Shown, a: &Agent, k: &Kit, dark: bool) -> El {
+    let fact = |label: &str, value: &str| {
+        let value = if value.is_empty() { "none" } else { value };
+        col()
+            .gap(2.0)
+            .child(text(label).font(k.ty.small).color(k.c.text_faint))
+            .child(text(value).font(k.ty.ui_medium).color(k.c.text_base))
+    };
+    let compaction = if a.compaction == AUTO { a.compaction.clone() } else { format!("{} tokens", a.compaction) };
+    let works: Vec<_> = snap.working.iter().filter(|(w, _)| *w == a.slug).map(|(_, c)| format!("#{c}")).collect();
+    let prompt = if a.prompt.is_empty() {
+        text("This agent has no starting prompt.").font(k.ty.ui).color(k.c.text_muted)
+    } else {
+        Markdown::new(a.prompt.clone()).hard_breaks(true).selectable(true).build(k).w_full()
+    };
+    col()
+        .w_full()
+        .max_w(760.0)
+        .gap(18.0)
+        .child(text(format!("@{}", a.slug)).font(rune::TextStyle::new(20.0, 560.0).lh(28.0)).color(hue(&a.slug, dark)))
+        .children(
+            (!works.is_empty())
+                .then(|| text(format!("Working in {}", works.join(", "))).font(k.ty.ui).color(k.c.success.fg)),
         )
-        .child(title("Channels").pt(8.0))
-        .child(channels)
-        .child(new)
+        .child(
+            row()
+                .gap(28.0)
+                .child(fact("Harness", &a.harness))
+                .child(fact("Model", &a.model))
+                .child(fact("Effort", &a.effort))
+                .child(fact("Compaction", &compaction)),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(text("Starting prompt").font(k.ty.small).color(k.c.text_faint))
+                .child(el().w_full().padding(16.0).radius(8.0).border(1.0, k.c.border_base).child(prompt)),
+        )
 }
 
 fn channel(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
@@ -493,29 +645,46 @@ fn channel(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
     } else {
         ""
     };
-    let pause = snap.paused;
+    // Who has a session here, and who is being looked at.
+    let here =
+        snap.agents.iter().map(|a| &a.slug).filter(|a| snap.present.contains(a) || snap.agent.as_ref() == Some(a));
+    let mut sessions = row().grow(1.0).min_w(0.0).gap(4.0).flex_wrap();
+    for slug in here {
+        let (name, on) = (slug.clone(), snap.agent.as_ref() == Some(slug));
+        sessions = sessions.child(
+            row()
+                .key(format!("session-of-{slug}"))
+                .label(format!("Session of {slug}"))
+                .role("button")
+                .focusable(true)
+                .px(8.0)
+                .py(4.0)
+                .gap(6.0)
+                .items_center()
+                .radius(6.0)
+                .fill(if on { soft(dark) } else { k.c.page })
+                .hover(k.c.hover)
+                .child(text(format!("@{slug}")).font(k.ty.ui_medium).color(hue(slug, dark)))
+                .children(snap.works(slug).then(|| dot(k)))
+                .on_press(move |s: &mut State| s.select((!on).then(|| name.clone()))),
+        );
+    }
+    let beats = match snap.beats().count() {
+        0 => "Heartbeats".to_string(),
+        n => format!("Heartbeats ({n})"),
+    };
     let header = row()
         .w_full()
-        .items_center()
+        .items_start()
         .gap(12.0)
-        .child(text(format!("# {}", snap.channel)).font(k.ty.body_medium).color(k.c.text_base))
-        .child(text(status).font(k.ty.small).color(k.c.warning.fg).grow(1.0).truncate())
+        .child(text(format!("# {}", snap.channel)).font(k.ty.body_medium).color(k.c.text_base).pt(3.0))
+        .child(sessions)
         .child(
-            Button::new(match snap.heartbeats.iter().filter(|h| h.channel == snap.channel).count() {
-                0 => "Heartbeats".to_string(),
-                n => format!("Heartbeats ({n})"),
-            })
-            .variant(ButtonVariant::GhostMuted)
-            .on_press(|s: &mut State| s.heartbeats = Some(Beat::default()))
-            .build(k)
-            .key("heartbeats"),
-        )
-        .child(
-            Button::new(if pause { "Resume" } else { "Pause" })
-                .variant(if pause { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
-                .on_press(move |s: &mut State| s.act(Action::Pause(!pause), |_, _| {}))
+            Button::new(beats)
+                .variant(if s.heartbeats.is_some() { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+                .on_press(|s: &mut State| s.open_heartbeats())
                 .build(k)
-                .key("pause"),
+                .key("heartbeats"),
         );
 
     let mut list = col()
@@ -525,7 +694,19 @@ fn channel(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
         .min_h(0.0)
         .gap(16.0)
         .scroll(ScrollSpec::stick_bottom());
-    if snap.messages.is_empty() {
+    if snap.agents.is_empty() {
+        list = list.child(
+            col().gap(12.0).child(text("This project has no agent yet.").font(k.ty.ui).color(k.c.text_muted)).child(
+                row().child(
+                    Button::new("Add an agent")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut State| s.open_team())
+                        .build(k)
+                        .key("first-agent"),
+                ),
+            ),
+        );
+    } else if snap.messages.is_empty() {
         list = list.child(
             text("Tag an agent with @name to wake it up. In each channel, it has a session of its own.")
                 .font(k.ty.ui)
@@ -533,8 +714,17 @@ fn channel(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
                 .wrap(),
         );
     }
+    if snap.older_messages {
+        list = list.child(older(0, "Show older messages", k));
+    }
+    let mut day = "";
     for m in &snap.messages {
-        let time = m.created_at.get(11..16).unwrap_or_default();
+        let (date, time) = (m.created_at.get(..10).unwrap_or_default(), m.created_at.get(11..16).unwrap_or_default());
+        if date != day {
+            day = date;
+            list = list.child(text(date).key(format!("day-{date}")).font(k.ty.small_medium).color(k.c.text_faint));
+        }
+        let failures = snap.failures.iter().filter(|f| f.message == m.id).map(|f| failure(f, k));
         list = list.child(
             col()
                 .key(format!("message-{}", m.id))
@@ -550,9 +740,10 @@ fn channel(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
                                 .then(|| text(format!("from #{}", m.origin)).font(k.ty.small).color(k.c.text_accent)),
                         )
                         .children((m.heartbeat != 0).then(|| text("heartbeat").font(k.ty.small).color(k.c.text_accent)))
-                        .child(text(format!("{} · {time} UTC", m.id)).font(k.ty.small).color(k.c.text_faint)),
+                        .child(text(format!("{} · {time}", m.id)).font(k.ty.small).color(k.c.text_faint)),
                 )
-                .child(Markdown::new(m.text.clone()).hard_breaks(true).selectable(true).build(k).w_full()),
+                .child(Markdown::new(m.text.clone()).hard_breaks(true).selectable(true).build(k).w_full())
+                .children(failures),
         );
     }
 
@@ -581,28 +772,64 @@ fn channel(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
                 .key("send"),
         );
     col()
+        .key("channel-pane")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .padding(16.0)
         .gap(12.0)
-        .child(header)
-        .children(s.problem().map(|p| problem(p, s.copied, k)))
+        .child(header.key("header"))
+        .children(
+            (!status.is_empty()).then(|| text(status).key("status").font(k.ty.small).color(k.c.warning.fg).truncate()),
+        )
+        .children(s.problem().map(|p| problem(p, s.copied, k).key("problem")))
         .child(list)
-        .child(text(s.notice.clone()).font(k.ty.small).color(k.c.text_muted).truncate())
-        .child(composer)
+        .child(text(s.notice.clone()).key("notice").font(k.ty.small).color(k.c.text_muted).truncate())
+        .child(composer.key("composer"))
+}
+
+/// An agent that did not finish what this message asked. Its session has the details.
+fn failure(f: &Failure, k: &Kit) -> El {
+    let agent = f.agent.clone();
+    let why = f.why.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
+    let (said, color) = match f.stopped {
+        true => (format!("You stopped @{agent}"), k.c.text_faint),
+        false => (format!("@{agent} failed: {why}"), k.c.danger.fg),
+    };
+    text(said)
+        .key(format!("failure-{agent}"))
+        .role("button")
+        .focusable(true)
+        .font(k.ty.small_medium)
+        .color(color)
+        .w_full()
+        .pt(4.0)
+        .wrap()
+        .on_press(move |s: &mut State| s.select(Some(agent.clone())))
+}
+
+/// The button for older messages, or older entries of a session.
+fn older(which: usize, label: &str, k: &Kit) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::GhostMuted)
+        .on_press(move |s: &mut State| s.older(which))
+        .build(k)
+        .key(format!("older-{which}"))
 }
 
 fn session(s: &State, snap: &Shown, slug: &str, k: &Kit, dark: bool) -> El {
     let (asked, working) = (s.resetting.as_deref() == Some(slug), snap.works(slug));
     let entries = &snap.entries;
     let name = slug.to_string();
-    let reset = Button::new(if asked { "Clear its context?" } else { "Reset" })
-        .variant(if asked { ButtonVariant::Danger } else { ButtonVariant::Ghost })
-        .disabled(working || entries.is_empty())
-        .on_press(move |s: &mut State| s.reset(&name))
-        .build(k)
-        .key("reset");
+    let control = if working {
+        Button::new("Stop").variant(ButtonVariant::Danger).on_press(move |s: &mut State| s.stop(name.clone()))
+    } else {
+        Button::new(if asked { "Clear its context?" } else { "Reset" })
+            .variant(if asked { ButtonVariant::Danger } else { ButtonVariant::Ghost })
+            .disabled(entries.is_empty())
+            .on_press(move |s: &mut State| s.reset(&name))
+    };
+    let control = control.build(k).key(if working { "stop" } else { "reset" });
     let header = row()
         .w_full()
         .items_center()
@@ -614,7 +841,7 @@ fn session(s: &State, snap: &Shown, slug: &str, k: &Kit, dark: bool) -> El {
                 .grow(1.0)
                 .truncate(),
         )
-        .child(reset)
+        .child(control)
         .child(Button::new("Close").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.select(None)).build(k));
     let mut list = col()
         .key(format!("session-{slug}-{}", snap.channel))
@@ -631,22 +858,25 @@ fn session(s: &State, snap: &Shown, slug: &str, k: &Kit, dark: bool) -> El {
                 .wrap(),
         );
     }
-    for e in entries {
-        list = list.child(entry(e, s.unfolded.contains(&e.id), k).key(format!("entry-{}", e.id)).w_full());
+    if snap.older_entries {
+        list = list.child(older(1, "Show what came before", k));
     }
-    col().w(400.0).h_full().padding(16.0).gap(12.0).fill(k.c.layer_01).child(header).child(list)
+    for e in entries {
+        list = list.child(entry(e, s.unfolded.contains(&e.id), k, dark).key(format!("entry-{}", e.id)).w_full());
+    }
+    col().min_w(0.0).h_full().padding(16.0).gap(12.0).child(header).child(list)
 }
 
 /// One thing in a session: what the agent received and what it posted stand out, its own words
 /// are plain text, and its tools are small.
-fn entry(e: &Entry, unfolded: bool, k: &Kit) -> El {
+fn entry(e: &Entry, unfolded: bool, k: &Kit, dark: bool) -> El {
     let words = |source: &str| Markdown::new(source).hard_breaks(true).selectable(true).build(k).w_full();
     let card = |label: &str, color: Color| {
         col()
             .padding(10.0)
             .gap(4.0)
             .radius(6.0)
-            .fill(k.c.layer_03)
+            .fill(soft(dark))
             .child(text(label).font(k.ty.small_medium).color(color))
     };
     match e.kind.as_str() {
@@ -671,6 +901,7 @@ fn entry(e: &Entry, unfolded: bool, k: &Kit) -> El {
         "compacted" => {
             text(format!("Context compacted {}", e.text)).font(k.ty.small_medium).color(k.c.text_faint).px(10.0)
         }
+        "stopped" => text("You stopped it here").font(k.ty.small_medium).color(k.c.text_faint).px(10.0),
         "refused" => {
             let (name, args) = e.tool();
             card("Athen said no", k.c.warning.fg)
@@ -715,7 +946,7 @@ fn long(id: i64, source: &str, unfolded: bool, k: &Kit) -> El {
 }
 
 /// The heartbeats of a channel, and the form for a new one.
-fn heartbeats_dialog(beat: &Beat, snap: &Shown, k: &Kit, dark: bool, layer: &mut Vec<El>) {
+fn heartbeats(beat: &Beat, snap: &Shown, k: &Kit, dark: bool) -> El {
     let line = |h: &Heartbeat| {
         let id = h.id;
         let head = row()
@@ -745,14 +976,19 @@ fn heartbeats_dialog(beat: &Beat, snap: &Shown, k: &Kit, dark: bool, layer: &mut
             )
             .child(stop.build(k).key(format!("stop-{id}")))
     };
-    let here = snap.heartbeats.iter().filter(|h| h.channel == snap.channel);
-    let list = col()
+    let mut list = col()
         .key("heartbeat-list")
         .w_full()
-        .max_h(240.0)
-        .gap(12.0)
+        .shrink()
+        .min_h(0.0)
+        .gap(14.0)
         .scroll(ScrollSpec { stick_bottom: false })
-        .children(here.map(line));
+        .children(snap.beats().map(line));
+    if snap.beats().next().is_none() {
+        let about =
+            "No heartbeat yet. It is a message posted in this channel again and again, which can wake agents up.";
+        list = list.child(text(about).font(k.ty.ui).color(k.c.text_muted).w_full().wrap());
+    }
     let cron = TextInput::new(&beat.cron)
         .label("When")
         .placeholder("0 7 * * *")
@@ -770,22 +1006,31 @@ fn heartbeats_dialog(beat: &Beat, snap: &Shown, k: &Kit, dark: bool, layer: &mut
         .return_inserts_newline(true)
         .build(k)
         .key("beat-text");
-    let when = "When: minute, hour, day, month, day of the week (cron, local time)";
-    Dialog::new("heartbeats-panel", format!("Heartbeats of #{}", snap.channel))
-        .open(true)
-        .width(520.0)
-        .fit()
-        .body_padded(true)
-        .on_close(|s: &mut State| s.heartbeats = None)
+    let when = "When, in cron: minute, hour, day, month, weekday";
+    let header = row()
+        .w_full()
+        .items_center()
         .child(
-            col()
-                .w_full()
-                .gap(16.0)
-                .child(list)
-                .child(Field::new().label(when).control(cron).error_opt(beat.error.clone()).build(k))
-                .child(Field::new().label("Message").control(message).build(k)),
+            text(format!("Heartbeats in #{}", snap.channel))
+                .font(k.ty.body_medium)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .truncate(),
         )
-        .footer(
+        .child(
+            Button::new("Close").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.heartbeats = None).build(k),
+        );
+    col()
+        .min_w(0.0)
+        .h_full()
+        .padding(16.0)
+        .gap(16.0)
+        .child(header)
+        .child(list)
+        .child(el().w_full().h(1.0).fill(k.c.border_base))
+        .child(Field::new().label(when).control(cron).error_opt(beat.error.clone()).build(k))
+        .child(Field::new().label("Message").control(message).build(k))
+        .child(
             row().w_full().justify_end().child(
                 Button::new("Add")
                     .variant(ButtonVariant::Contrast)
@@ -794,7 +1039,6 @@ fn heartbeats_dialog(beat: &Beat, snap: &Shown, k: &Kit, dark: bool, layer: &mut
                     .key("add-heartbeat"),
             ),
         )
-        .build(k, layer);
 }
 
 fn server_dialog(link: &Link, k: &Kit, layer: &mut Vec<El>) {
@@ -825,9 +1069,7 @@ fn server_dialog(link: &Link, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-fn form_dialog(s: &State, form: &Form, k: &Kit, dark: bool, layer: &mut Vec<El>) {
-    // The menus open above the dialog, so they are added to the layer after it.
-    let mut menus = vec![];
+fn agent_form(s: &State, form: &Form, k: &Kit, dark: bool, layer: &mut Vec<El>) -> El {
     let mut select = |i: usize, label: &str, options: Vec<SelectOption>, current: &str, set: fn(&mut State, &str)| {
         let select = Select::options(format!("select-{i}"), &options)
             .label(label)
@@ -837,7 +1079,7 @@ fn form_dialog(s: &State, form: &Form, k: &Kit, dark: bool, layer: &mut Vec<El>)
             .surface_fill(raised(dark))
             .open_state(&s.menus[i], move |s: &mut State| &mut s.menus[i])
             .on_choose(move |s: &mut State, v: &str, _: &mut Tx| set(s, v))
-            .build(k, &mut menus);
+            .build(k, layer);
         Field::new().label(label).control(select).build(k).grow(1.0)
     };
     let choices = s.harnesses().find(|(name, _)| *name == form.harness).map(|(_, c)| c);
@@ -874,42 +1116,45 @@ fn form_dialog(s: &State, form: &Form, k: &Kit, dark: bool, layer: &mut Vec<El>)
             .on_submit(|s: &mut State, _: &mut Tx| s.add_agent())
             .build(k)
             .key("compaction");
-        Field::new().label("Compaction: auto, or a number of tokens from 100000").control(input).build(k)
+        Field::new().label("Compaction: auto, or 100000 tokens or more").control(input).build(k)
     });
     let prompt = TextArea::new(&form.prompt)
         .placeholder("What this agent is and does")
-        .rows(8)
+        .rows(14)
         .width(None)
         .on_edit_opt(|s: &mut State| s.form.as_mut().map(|f| &mut f.prompt))
         .return_inserts_newline(true)
         .build(k)
         .key("prompt");
-    Dialog::new("new-agent", "New agent")
-        .open(true)
-        .width(520.0)
-        .fit()
-        .body_padded(true)
-        .on_close(|s: &mut State| s.form = None)
+    col()
+        .w_full()
+        .max_w(620.0)
+        .gap(16.0)
+        .child(text("New agent").font(rune::TextStyle::new(20.0, 560.0).lh(28.0)).color(k.c.text_base))
+        .child(Field::new().label("Name").control(slug).error_opt(form.error.clone()).build(k))
+        .child(choices)
+        .children(compaction)
+        .child(Field::new().label("Starting prompt").control(prompt).build(k))
         .child(
-            col()
+            row()
                 .w_full()
-                .gap(16.0)
-                .child(Field::new().label("Name").control(slug).error_opt(form.error.clone()).build(k))
-                .child(choices)
-                .children(compaction)
-                .child(Field::new().label("Starting prompt").control(prompt).build(k)),
+                .gap(8.0)
+                .justify_end()
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| s.form = None)
+                        .build(k)
+                        .key("cancel"),
+                )
+                .child(
+                    Button::new("Add")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut State| s.add_agent())
+                        .build(k)
+                        .key("add"),
+                ),
         )
-        .footer(
-            row().w_full().justify_end().child(
-                Button::new("Add")
-                    .variant(ButtonVariant::Contrast)
-                    .on_press(|s: &mut State| s.add_agent())
-                    .build(k)
-                    .key("add"),
-            ),
-        )
-        .build(k, layer);
-    layer.extend(menus);
 }
 
 /// The background of a menu, which must stand out from what it covers.
@@ -946,6 +1191,8 @@ fn main() {
         let mut state = State {
             handle,
             project: None,
+            team: None,
+            parts: [PART; 2],
             close: None,
             lost: None,
             server: false,

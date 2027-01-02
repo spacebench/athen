@@ -4,9 +4,12 @@
 //! the API in `athen_api`.
 mod acp;
 mod cron;
+#[cfg(test)]
+mod fake;
 pub mod harness;
 mod keys;
 mod mcp;
+mod processes;
 mod server;
 mod store;
 
@@ -14,6 +17,7 @@ pub use athen_api::*;
 use cron::Cron;
 use harness::{Event, Turn};
 use keys::Keys;
+use processes::Processes;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
@@ -48,7 +52,10 @@ pub struct Athen {
     keys: Keys,
     paused: AtomicBool,
     closed: AtomicBool,
-    running: Mutex<HashMap<String, Child>>, // by the key of the turn
+    running: Mutex<HashMap<String, Running>>, // by the key of the turn
+    /// How many turns there were.
+    turns: AtomicU64,
+    processes: Processes,
     wake: Sender<()>,
     programs: Mutex<Vec<Program>>,
     /// Changes each time something does, for the clients that wait for it.
@@ -90,6 +97,8 @@ impl Athen {
             address: format!("http://{}", server.server_addr()),
             keys: Keys::open(&dir)?,
             running: Mutex::default(),
+            turns: AtomicU64::new(0),
+            processes: Processes::new(&new_epoch()),
             programs: Mutex::default(),
             version: Mutex::new(1),
             changed: Condvar::new(),
@@ -156,7 +165,19 @@ impl Athen {
         let same = |version: &mut u64| *version == look.version && *self.epoch.lock().unwrap() == look.epoch;
         let version = *self.changed.wait_timeout_while(self.version.lock().unwrap(), wait, same).unwrap().0;
         let epoch = self.epoch.lock().unwrap().clone();
-        let (message, entry) = if epoch == look.epoch { (look.message, look.entry) } else { (0, 0) };
+        let whole = epoch != look.epoch;
+        let (message, entry) = if whole { (0, 0) } else { (look.message, look.entry) };
+        // One more than asked, to know if there are older ones.
+        let limit = |n: i64| if whole && n > 0 { n + 1 } else { i64::MAX };
+        let mut messages = self.store.messages(&look.channel, message, limit(look.messages))?;
+        let mut entries = match &look.agent {
+            Some(agent) => self.store.entries(agent, &look.channel, entry, limit(look.entries))?,
+            None => vec![],
+        };
+        let older_messages = messages.len() as i64 == limit(look.messages);
+        let older_entries = entries.len() as i64 == limit(look.entries);
+        messages.drain(..usize::from(older_messages));
+        entries.drain(..usize::from(older_entries));
         Ok(View {
             version,
             epoch,
@@ -167,11 +188,12 @@ impl Athen {
             heartbeats: self.store.heartbeats()?,
             working: self.working()?,
             paused: self.paused(),
-            messages: self.store.messages(&look.channel, message)?,
-            entries: match &look.agent {
-                Some(agent) => self.store.entries(agent, &look.channel, entry)?,
-                None => vec![],
-            },
+            present: self.store.present(&look.channel)?,
+            messages,
+            entries,
+            older_messages,
+            older_entries,
+            failures: self.store.failures(&look.channel)?,
         })
     }
 
@@ -186,6 +208,7 @@ impl Athen {
             }
             Action::StopHeartbeat(id) => return self.stop_heartbeat(id),
             Action::Reset { agent, channel } => self.reset(&agent, &channel)?,
+            Action::Stop { agent, channel } => self.stop(&agent, &channel)?,
             Action::Pause(paused) => self.set_paused(paused),
         }
         Ok(String::new())
@@ -250,7 +273,7 @@ impl Athen {
     }
 
     pub fn messages(&self, channel: &str) -> Result<Vec<Message>> {
-        self.store.messages(channel, 0)
+        self.store.messages(channel, 0, i64::MAX)
     }
 
     /// The sessions at work: agent and channel.
@@ -260,7 +283,7 @@ impl Athen {
 
     /// An agent's private session in a channel.
     pub fn session(&self, slug: &str, channel: &str) -> Result<Vec<Entry>> {
-        self.store.entries(slug, channel, 0)
+        self.store.entries(slug, channel, 0, i64::MAX)
     }
 
     /// Clear an agent's context in a channel: its next message there starts a new session, with
@@ -381,13 +404,25 @@ impl Athen {
         self.paused.load(SeqCst)
     }
 
-    /// Stop the agents at work. Their messages are delivered again next time.
+    /// Stop the turn of a session, with the commands it started. What it did before stays.
+    pub fn stop(&self, slug: &str, channel: &str) -> Result<()> {
+        let mut running = self.running.lock().unwrap();
+        let turn = running.values_mut().find(|r| r.agent == slug && r.channel == channel);
+        let Some(turn) = turn else { return Err(format!("@{slug} is not working in #{channel}").into()) };
+        turn.stopped = true;
+        let _ = turn.child.kill();
+        self.processes.stop(turn.id);
+        Ok(())
+    }
+
+    /// Stop the agents at work, and every command they started. Their messages are delivered again next time.
     pub fn close(&self) {
         self.paused.store(true, SeqCst);
         self.closed.store(true, SeqCst);
-        for child in self.running.lock().unwrap().values_mut() {
-            let _ = child.kill();
+        for turn in self.running.lock().unwrap().values_mut() {
+            let _ = turn.child.kill();
         }
+        self.processes.stop_all();
     }
 
     /// Start a turn for each session that has messages waiting and is free. Only the dispatcher
@@ -402,10 +437,16 @@ impl Athen {
                 if athen.closed.load(SeqCst) {
                     return; // interrupted: left as running, for `recover`
                 }
-                if let Err(e) = &result {
-                    let _ = athen.store.add_entry(&session, "error", &e.to_string());
+                let (status, why) = match result {
+                    Ok(Turned::Finished) => ("done", String::new()),
+                    Ok(Turned::Stopped) => ("stopped", String::new()),
+                    Err(e) => ("failed", e.to_string()),
+                };
+                if status != "done" {
+                    let kind = if status == "failed" { "error" } else { status };
+                    let _ = athen.store.add_entry(&session, kind, &why);
                 }
-                let _ = athen.store.finish(&session, result.is_ok());
+                let _ = athen.store.finish(&session, status, &why);
                 let _ = athen.wake.send(());
                 athen.change();
             });
@@ -413,7 +454,7 @@ impl Athen {
     }
 
     /// One turn of a session: give it its messages, record what it does, wait for the end.
-    fn turn(&self, session: &Session, messages: &[Message]) -> Result<()> {
+    fn turn(&self, session: &Session, messages: &[Message]) -> Result<Turned> {
         let harness = harness::find(&session.agent.harness).ok_or("unknown harness")?;
         let input = input(session, harness.note(), messages);
         self.store.add_entry(session, "input", &input)?;
@@ -432,16 +473,19 @@ impl Athen {
             url: &format!("{}/mcp", self.address),
             token: &pass.key,
         };
-        let mut child = harness::hidden(&mut harness.command(&turn)?)
+        let mut command = harness.command(&turn)?;
+        harness::hidden(&mut command)
             .current_dir(&self.folder)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("cannot start {}: {e}", harness.name()))?;
+            .stderr(Stdio::piped());
+        let id = self.turns.fetch_add(1, SeqCst);
+        let mut child =
+            self.processes.start(id, &mut command).map_err(|e| format!("cannot start {}: {e}", harness.name()))?;
         let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let mut stderr = child.stderr.take().unwrap();
-        self.running.lock().unwrap().insert(pass.key.clone(), child);
+        let (agent, channel) = (agent.clone(), channel.clone());
+        self.running.lock().unwrap().insert(pass.key.clone(), Running { id, child, agent, channel, stopped: false });
         let errors = std::thread::spawn(move || {
             let mut bytes = vec![];
             let _ = stderr.read_to_end(&mut bytes);
@@ -470,32 +514,53 @@ impl Athen {
             self.change();
             Ok(())
         });
-        let status = self.end(&pass.key);
+        let (status, stopped) = self.end(&pass.key);
         drop(pass);
-        if finished? {
-            return Ok(());
+        if stopped {
+            return Ok(Turned::Stopped);
         }
+        if finished? {
+            return Ok(Turned::Finished);
+        }
+        self.processes.stop(id); // what it left would keep its output open
         Err(format!("{} stopped ({status}) {}", harness.name(), errors.join().unwrap_or_default()).into())
     }
 
-    /// Let a program end by itself, or stop it after a few seconds; says how it ended.
-    fn end(&self, token: &str) -> String {
+    /// Let a program end by itself, or stop it after a few seconds; says how it ended, and if the user stopped it.
+    fn end(&self, token: &str) -> (String, bool) {
         let start = Instant::now();
         loop {
             let mut running = self.running.lock().unwrap();
-            let Some(child) = running.get_mut(token) else { return "lost".into() };
+            let Some(Running { child, stopped, .. }) = running.get_mut(token) else { return ("lost".into(), false) };
+            let stopped = *stopped;
             if start.elapsed() > Duration::from_secs(5) {
                 let _ = child.kill();
                 let _ = child.wait();
             }
             if let Ok(Some(status)) = child.try_wait() {
                 running.remove(token);
-                return status.to_string();
+                return (status.to_string(), stopped);
             }
             drop(running);
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// A turn at work.
+struct Running {
+    id: u64,
+    child: Child,
+    agent: String,
+    channel: String,
+    /// By the user.
+    stopped: bool,
+}
+
+/// How a turn ended, when it did not fail.
+enum Turned {
+    Finished,
+    Stopped,
 }
 
 /// The key of a turn. However the turn ends, the key and the file that has it end too.
@@ -610,7 +675,7 @@ mod tests {
         s.post(GENERAL, &message(GENERAL, "marie", "two"), &louis()).unwrap();
         s.post(GENERAL, &message(GENERAL, "marie", "three"), &louis()).unwrap();
         assert!(s.claim().unwrap().is_none(), "louis is working");
-        s.finish(&session, true).unwrap();
+        s.finish(&session, "done", "").unwrap();
         assert_eq!(s.claim().unwrap().unwrap().1.len(), 2);
         assert_eq!(s.recover().unwrap(), 2);
     }
@@ -626,15 +691,15 @@ mod tests {
         assert_eq!(messages[0].text, "two");
         s.set_session(&general, "g").unwrap();
         s.add_entry(&invoices, "text", "hello").unwrap();
-        assert!(s.entries("louis", GENERAL, 0).unwrap().is_empty());
+        assert!(s.entries("louis", GENERAL, 0, i64::MAX).unwrap().is_empty());
 
-        s.finish(&general, true).unwrap();
+        s.finish(&general, "done", "").unwrap();
         assert_eq!(s.working().unwrap(), [("louis".into(), "invoices".into())]);
         assert!(!s.reset("louis", "invoices").unwrap(), "louis is working there");
-        s.finish(&invoices, true).unwrap();
+        s.finish(&invoices, "done", "").unwrap();
         assert!(s.reset("louis", "invoices").unwrap());
-        assert!(s.entries("louis", "invoices", 0).unwrap().is_empty());
-        assert_eq!(s.messages("invoices", 0).unwrap().len(), 1);
+        assert!(s.entries("louis", "invoices", 0, i64::MAX).unwrap().is_empty());
+        assert_eq!(s.messages("invoices", 0, i64::MAX).unwrap().len(), 1);
         s.post(GENERAL, &message(GENERAL, USER, "three"), &louis()).unwrap();
         assert_eq!(s.claim().unwrap().unwrap().0.id.as_deref(), Some("g"), "the other session goes on");
     }
@@ -693,7 +758,7 @@ mod tests {
         let next = || {
             s.post(GENERAL, &message(GENERAL, USER, "go"), &louis()).unwrap();
             let session = s.claim().unwrap().unwrap().0;
-            s.finish(&session, true).unwrap();
+            s.finish(&session, "done", "").unwrap();
             session
         };
         s.set_session(&next(), "x").unwrap();

@@ -29,11 +29,22 @@ pub struct Message {
     pub id: i64,
     pub sender: String,
     pub text: String,
+    /// In the local time of the server: `2027-01-31 07:00:00`.
     pub created_at: String,
     /// The channel its sender was working in, which can be another one.
     pub origin: String,
     /// The heartbeat that posted it, or 0.
     pub heartbeat: i64,
+}
+
+/// An agent that was woken up by a message and did not finish.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Failure {
+    pub message: i64,
+    pub agent: String,
+    /// Stopped by the user.
+    pub stopped: bool,
+    pub why: String,
 }
 
 /// A message that is posted in a channel again and again.
@@ -100,6 +111,9 @@ pub struct Look {
     /// The last message and the last entry it has of this channel and this session, or 0.
     pub message: i64,
     pub entry: i64,
+    /// When all is sent, how many messages and entries at most: the last ones. 0 is no limit.
+    pub messages: i64,
+    pub entries: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -115,19 +129,43 @@ pub struct View {
     /// The sessions at work: agent and channel.
     pub working: Vec<(String, String)>,
     pub paused: bool,
+    /// The agents that have a session in this channel.
+    pub present: Vec<String>,
     /// Those after `Look::message`, and after `Look::entry`.
     pub messages: Vec<Message>,
     pub entries: Vec<Entry>,
+    /// When all is sent: if there are older ones, left out by the limits.
+    pub older_messages: bool,
+    pub older_entries: bool,
+    /// All those of this channel.
+    pub failures: Vec<Failure>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Action {
-    Post { channel: String, text: String },
-    AddChannel { name: String },
+    Post {
+        channel: String,
+        text: String,
+    },
+    AddChannel {
+        name: String,
+    },
     AddAgent(Agent),
-    AddHeartbeat { channel: String, cron: String, text: String },
+    AddHeartbeat {
+        channel: String,
+        cron: String,
+        text: String,
+    },
     StopHeartbeat(i64),
-    Reset { agent: String, channel: String },
+    Reset {
+        agent: String,
+        channel: String,
+    },
+    /// Stop the turn of a session, and the commands it started.
+    Stop {
+        agent: String,
+        channel: String,
+    },
     Pause(bool),
 }
 

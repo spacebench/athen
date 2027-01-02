@@ -60,6 +60,8 @@ pub enum Event {
 }
 
 pub static HARNESSES: &[&dyn Harness] = &[
+    #[cfg(test)]
+    &crate::fake::Fake,
     &Claude,
     &Acp {
         name: "antigravity",
