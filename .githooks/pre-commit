@@ -1,0 +1,13 @@
+#!/bin/sh
+# Formats the Rust and Markdown files that are being committed.
+# Turned on once per copy of the repository: git config core.hooksPath .githooks
+set -e
+staged() { git diff --cached --name-only --diff-filter=ACM -- "$1"; }
+if [ -n "$(staged '*.rs')" ]; then
+  cargo fmt
+  staged '*.rs' | xargs git add
+fi
+if [ -n "$(staged '*.md')" ]; then
+  staged '*.md' | xargs npx --yes prettier@3.10.3 --log-level warn --write
+  staged '*.md' | xargs git add
+fi

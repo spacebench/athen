@@ -13,8 +13,12 @@ pub fn serve(server: Server, athen: Arc<Athen>) {
 }
 
 fn handle(mut request: Request, athen: &Athen) {
-    let token = request.headers().iter().find(|h| h.field.equiv("Authorization"))
-        .and_then(|h| h.value.as_str().strip_prefix("Bearer ")).unwrap_or_default();
+    let token = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Authorization"))
+        .and_then(|h| h.value.as_str().strip_prefix("Bearer "))
+        .unwrap_or_default();
     let Some((slug, channel)) = athen.session_of(token) else {
         return drop(request.respond(Response::empty(401)));
     };
@@ -55,8 +59,9 @@ fn answer(call: &Value, slug: &str, channel: &str, athen: &Athen) -> Option<Valu
                   The database:\n\n{}", athen.store.schema()), "sql"),
         ]}),
         "tools/call" => {
-            let arg = |name: &str| params["arguments"][name].as_str()
-                .ok_or_else(|| format!("missing argument: {name}").into());
+            let arg = |name: &str| {
+                params["arguments"][name].as_str().ok_or_else(|| format!("missing argument: {name}").into())
+            };
             let result: Result<String> = match params["name"].as_str()? {
                 "post" => arg("text").and_then(|text| athen.post(channel, slug, text)),
                 "query" => arg("sql").and_then(|sql| athen.store.query(sql)),

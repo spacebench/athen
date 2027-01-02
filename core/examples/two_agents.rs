@@ -8,8 +8,12 @@ fn main() -> athen_core::Result<()> {
     let athen = Athen::open(folder.as_ref(), || {})?;
     for (slug, prompt) in [("louis", "You like riddles."), ("marie", "You solve riddles.")] {
         athen.add_agent(&Agent {
-            slug: slug.into(), prompt: prompt.into(), harness: "claude".into(),
-            model: "sonnet".into(), effort: "low".into(), ..Agent::default()
+            slug: slug.into(),
+            prompt: prompt.into(),
+            harness: "claude".into(),
+            model: "sonnet".into(),
+            effort: "low".into(),
+            ..Agent::default()
         })?;
     }
     athen.post(GENERAL, USER, "@louis give @marie a short riddle. When she answers, tell me if she is right.")?;

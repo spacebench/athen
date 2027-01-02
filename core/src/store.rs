@@ -168,9 +168,17 @@ impl Store for Sqlite {
     fn agents(&self) -> Result<Vec<Agent>> {
         let db = self.db();
         let mut stmt = db.prepare("SELECT slug, harness, model, effort, prompt FROM agents ORDER BY rowid")?;
-        Ok(stmt.query_map([], |r| Ok(Agent {
-            slug: r.get(0)?, harness: r.get(1)?, model: r.get(2)?, effort: r.get(3)?, prompt: r.get(4)?,
-        }))?.collect::<rusqlite::Result<_>>()?)
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(Agent {
+                    slug: r.get(0)?,
+                    harness: r.get(1)?,
+                    model: r.get(2)?,
+                    effort: r.get(3)?,
+                    prompt: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     fn post(&self, channel: &str, sender: &str, text: &str, recipients: &[String]) -> Result<i64> {
@@ -187,8 +195,7 @@ impl Store for Sqlite {
 
     fn messages(&self, channel: &str) -> Result<Vec<Message>> {
         let db = self.db();
-        let mut stmt = db.prepare(
-            "SELECT id, sender, text, created_at FROM messages WHERE channel = ? ORDER BY id")?;
+        let mut stmt = db.prepare("SELECT id, sender, text, created_at FROM messages WHERE channel = ? ORDER BY id")?;
         Ok(stmt.query_map([channel], message)?.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -201,38 +208,56 @@ impl Store for Sqlite {
     fn claim(&self, max: i64) -> Result<Option<(Session, Vec<Message>)>> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        let found = tx.prepare(&format!(
-            "SELECT slug, harness, model, effort, prompt, d.channel, session_id FROM {ALL} d
+        let found = tx
+            .prepare(&format!(
+                "SELECT slug, harness, model, effort, prompt, d.channel, session_id FROM {ALL} d
              JOIN agents ON slug = d.agent
              LEFT JOIN sessions s ON s.agent = d.agent AND s.channel = d.channel
              WHERE d.status = 'pending'
              AND NOT EXISTS (SELECT 1 FROM {ALL} WHERE agent = d.agent AND channel = d.channel AND status = 'running')
              AND (SELECT count(*) FROM {ALL} WHERE channel = d.channel AND status <> 'pending' AND id >
                   (SELECT coalesce(max(id), 0) FROM messages WHERE channel = d.channel AND sender = 'user')) < ?
-             ORDER BY d.id LIMIT 1"))?
-            .query_map([max], |r| Ok(Session {
-                agent: Agent {
-                    slug: r.get(0)?, harness: r.get(1)?, model: r.get(2)?, effort: r.get(3)?, prompt: r.get(4)?,
-                },
-                channel: r.get(5)?,
-                id: r.get(6)?,
-            }))?.next().transpose()?;
+             ORDER BY d.id LIMIT 1"
+            ))?
+            .query_map([max], |r| {
+                Ok(Session {
+                    agent: Agent {
+                        slug: r.get(0)?,
+                        harness: r.get(1)?,
+                        model: r.get(2)?,
+                        effort: r.get(3)?,
+                        prompt: r.get(4)?,
+                    },
+                    channel: r.get(5)?,
+                    id: r.get(6)?,
+                })
+            })?
+            .next()
+            .transpose()?;
         let Some(session) = found else { return Ok(None) };
         let key = [&session.agent.slug, &session.channel];
-        let messages = tx.prepare(&format!(
-            "SELECT id, sender, text, created_at FROM {ALL}
-             WHERE agent = ? AND channel = ? AND status = 'pending' ORDER BY id"))?
-            .query_map(key, message)?.collect::<rusqlite::Result<_>>()?;
-        tx.execute("UPDATE deliveries SET status = 'running' WHERE agent = ? AND status = 'pending'
-                    AND message_id IN (SELECT id FROM messages WHERE channel = ?)", key)?;
+        let messages = tx
+            .prepare(&format!(
+                "SELECT id, sender, text, created_at FROM {ALL}
+             WHERE agent = ? AND channel = ? AND status = 'pending' ORDER BY id"
+            ))?
+            .query_map(key, message)?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.execute(
+            "UPDATE deliveries SET status = 'running' WHERE agent = ? AND status = 'pending'
+                    AND message_id IN (SELECT id FROM messages WHERE channel = ?)",
+            key,
+        )?;
         tx.commit()?;
         Ok(Some((session, messages)))
     }
 
     fn finish(&self, s: &Session, ok: bool) -> Result<()> {
-        self.db().execute("UPDATE deliveries SET status = ? WHERE agent = ? AND status = 'running'
+        self.db().execute(
+            "UPDATE deliveries SET status = ? WHERE agent = ? AND status = 'running'
                            AND message_id IN (SELECT id FROM messages WHERE channel = ?)",
-                          [if ok { "done" } else { "failed" }, &s.agent.slug, &s.channel])?;
+            [if ok { "done" } else { "failed" }, &s.agent.slug, &s.channel],
+        )?;
         Ok(())
     }
 
@@ -249,29 +274,38 @@ impl Store for Sqlite {
     }
 
     fn wakeups_since_user(&self, channel: &str) -> Result<i64> {
-        Ok(self.db().query_row(&format!(
-            "SELECT count(*) FROM {ALL} WHERE channel = ?1 AND status <> 'pending' AND id >
-             (SELECT coalesce(max(id), 0) FROM messages WHERE channel = ?1 AND sender = 'user')"),
-            [channel], |r| r.get(0))?)
+        Ok(self.db().query_row(
+            &format!(
+                "SELECT count(*) FROM {ALL} WHERE channel = ?1 AND status <> 'pending' AND id >
+             (SELECT coalesce(max(id), 0) FROM messages WHERE channel = ?1 AND sender = 'user')"
+            ),
+            [channel],
+            |r| r.get(0),
+        )?)
     }
 
     fn set_session(&self, s: &Session, id: &str) -> Result<()> {
-        self.db().execute("INSERT OR REPLACE INTO sessions (agent, channel, session_id) VALUES (?, ?, ?)",
-                          [&s.agent.slug, &s.channel, id])?;
+        self.db().execute(
+            "INSERT OR REPLACE INTO sessions (agent, channel, session_id) VALUES (?, ?, ?)",
+            [&s.agent.slug, &s.channel, id],
+        )?;
         Ok(())
     }
 
     fn add_entry(&self, s: &Session, kind: &str, text: &str) -> Result<()> {
-        self.db().execute("INSERT INTO session_events (agent, channel, kind, text) VALUES (?, ?, ?, ?)",
-                          [&s.agent.slug, &s.channel, kind, text])?;
+        self.db().execute(
+            "INSERT INTO session_events (agent, channel, kind, text) VALUES (?, ?, ?, ?)",
+            [&s.agent.slug, &s.channel, kind, text],
+        )?;
         Ok(())
     }
 
     fn entries(&self, agent: &str, channel: &str) -> Result<Vec<Entry>> {
         let db = self.db();
-        let mut stmt = db.prepare(
-            "SELECT id, kind, text FROM session_events WHERE agent = ? AND channel = ? ORDER BY id")?;
-        Ok(stmt.query_map([agent, channel], |r| Ok(Entry { id: r.get(0)?, kind: r.get(1)?, text: r.get(2)? }))?
+        let mut stmt =
+            db.prepare("SELECT id, kind, text FROM session_events WHERE agent = ? AND channel = ? ORDER BY id")?;
+        Ok(stmt
+            .query_map([agent, channel], |r| Ok(Entry { id: r.get(0)?, kind: r.get(1)?, text: r.get(2)? }))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -279,9 +313,11 @@ impl Store for Sqlite {
         let mut db = self.db();
         let tx = db.transaction()?;
         let key = [agent, channel];
-        let working: bool = tx.query_row(&format!(
-            "SELECT EXISTS (SELECT 1 FROM {ALL} WHERE agent = ? AND channel = ? AND status = 'running')"),
-            key, |r| r.get(0))?;
+        let working: bool = tx.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM {ALL} WHERE agent = ? AND channel = ? AND status = 'running')"),
+            key,
+            |r| r.get(0),
+        )?;
         if !working {
             tx.execute("DELETE FROM sessions WHERE agent = ? AND channel = ?", key)?;
             tx.execute("DELETE FROM session_events WHERE agent = ? AND channel = ?", key)?;

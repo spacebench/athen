@@ -29,8 +29,12 @@ impl Acp {
 
     fn choices(&self) -> Result<Choices> {
         let folder = std::env::temp_dir();
-        let mut child = hidden(&mut self.start()).current_dir(&folder)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let mut child = hidden(&mut self.start())
+            .current_dir(&folder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
         let mut link = Link::new(child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let answer = link.open().and_then(|_| link.call("session/new", json!({"cwd": folder, "mcpServers": []})));
         drop(link);
@@ -40,9 +44,16 @@ impl Acp {
         if !list(&answer["modes"]["availableModes"]).iter().any(|m| m["id"] == self.mode) {
             return Err(format!("it has no mode \"{}\"", self.mode).into());
         }
-        let options = |category: &str| option(&answer, category).map(|o| list(&o["options"]).iter().map(|c| Choice {
-            value: plain(&c["value"]), label: plain(&c["name"]),
-        }).collect()).unwrap_or_default();
+        let options = |category: &str| {
+            option(&answer, category)
+                .map(|o| {
+                    list(&o["options"])
+                        .iter()
+                        .map(|c| Choice { value: plain(&c["value"]), label: plain(&c["name"]) })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         Ok(Choices { models: options("model"), efforts: options("thought_level") })
     }
 }
@@ -66,15 +77,21 @@ impl Harness for Acp {
         Ok(self.start())
     }
 
-    fn talk(&self, turn: &Turn, stdin: ChildStdin, stdout: ChildStdout,
-            emit: &mut dyn FnMut(Event) -> Result<()>) -> Result<bool> {
+    fn talk(
+        &self,
+        turn: &Turn,
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+        emit: &mut dyn FnMut(Event) -> Result<()>,
+    ) -> Result<bool> {
         let mut link = Link::new(stdin, stdout);
         let can = link.open()?["agentCapabilities"].clone();
         let servers = json!([{"type": "http", "name": "athen", "url": turn.url,
             "headers": [{"name": "Authorization", "value": format!("Bearer {}", turn.token)}]}]);
         let (id, mut session) = match &turn.session.id {
             Some(id) => {
-                let how = if can["sessionCapabilities"]["resume"].is_object() { "session/resume" } else { "session/load" };
+                let how =
+                    if can["sessionCapabilities"]["resume"].is_object() { "session/resume" } else { "session/load" };
                 (id.clone(), link.call(how, json!({"sessionId": id, "cwd": turn.folder, "mcpServers": servers}))?)
             }
             None => {
@@ -88,14 +105,17 @@ impl Harness for Acp {
         // The model first: the efforts depend on it.
         for (category, value) in [("model", &turn.session.agent.model), ("thought_level", &turn.session.agent.effort)] {
             if let Some(o) = option(&session, category) {
-                session = link.call("session/set_config_option",
-                                    json!({"sessionId": id, "configId": o["id"], "value": value}))?;
+                session = link
+                    .call("session/set_config_option", json!({"sessionId": id, "configId": o["id"], "value": value}))?;
             }
         }
 
         let mut log = Log { text: String::new(), tools: HashMap::new(), emit };
-        let end = link.ask("session/prompt", json!({"sessionId": id, "prompt": [{"type": "text", "text": turn.input}]}),
-                           &mut |message| log.hear(message))?;
+        let end = link.ask(
+            "session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": turn.input}]}),
+            &mut |message| log.hear(message),
+        )?;
         log.flush()?;
         match end["stopReason"].as_str() {
             Some("end_turn") => Ok(true),
@@ -222,11 +242,14 @@ impl Log<'_> {
         }
         if ended && call["over"].is_null() {
             call["over"] = true.into();
-            let said: Vec<_> = list(&call["content"]).iter().map(|c| match c["type"].as_str() {
-                Some("content") => plain(&c["content"]["text"]),
-                Some(kind) => format!("[{kind} {}]", plain(&c["path"])),
-                None => String::new(),
-            }).collect();
+            let said: Vec<_> = list(&call["content"])
+                .iter()
+                .map(|c| match c["type"].as_str() {
+                    Some("content") => plain(&c["content"]["text"]),
+                    Some(kind) => format!("[{kind} {}]", plain(&c["path"])),
+                    None => String::new(),
+                })
+                .collect();
             let result = if said.is_empty() { plain(&call["rawOutput"]) } else { said.join("\n") };
             (self.emit)(Event::ToolResult(result))?;
         }
@@ -239,8 +262,11 @@ fn describe(call: &Value) -> String {
     if let Some((name, args)) = own_tool(call) {
         return format!("{name} {args}");
     }
-    let name = [&call["_meta"]["tool_name"], &call["name"], &call["kind"]].into_iter()
-        .find_map(|v| v.as_str()).unwrap_or("tool").replace(' ', "_");
+    let name = [&call["_meta"]["tool_name"], &call["name"], &call["kind"]]
+        .into_iter()
+        .find_map(|v| v.as_str())
+        .unwrap_or("tool")
+        .replace(' ', "_");
     if call["rawInput"].is_object() {
         format!("{name} {}", call["rawInput"])
     } else {
@@ -292,9 +318,11 @@ mod tests {
             Ok(())
         };
         let mut log = Log { text: String::new(), tools: HashMap::new(), emit: &mut emit };
-        let answer = log.hear(&json!({"id": 1, "method": "session/request_permission", "params": {
+        let answer = log
+            .hear(&json!({"id": 1, "method": "session/request_permission", "params": {
             "toolCall": call, "options": [
-                {"optionId": "y", "kind": "allow_once"}, {"optionId": "n", "kind": "reject_once"}]}})).unwrap();
+                {"optionId": "y", "kind": "allow_once"}, {"optionId": "n", "kind": "reject_once"}]}}))
+            .unwrap();
         (answer["outcome"]["optionId"].clone(), seen)
     }
 
@@ -304,7 +332,8 @@ mod tests {
             "rawInput": {"ServerName": "athen", "ToolName": "post", "Arguments": {"text": "hi"}}}));
         assert_eq!((answer, seen), ("y".into(), vec![r#"call post {"text":"hi"}"#.into()]));
 
-        let (answer, _) = ask(json!({"toolCallId": "1", "_meta": {"tool_name": "mcp_athen.query"}, "rawInput": {"sql": "x"}}));
+        let (answer, _) =
+            ask(json!({"toolCallId": "1", "_meta": {"tool_name": "mcp_athen.query"}, "rawInput": {"sql": "x"}}));
         assert_eq!(answer, "y");
 
         for call in [

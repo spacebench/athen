@@ -67,9 +67,11 @@ impl Entry {
     pub fn tool(&self) -> (&str, String) {
         let (name, json) = self.text.split_once(' ').unwrap_or((&self.text, ""));
         let args = match serde_json::from_str(json) {
-            Ok(serde_json::Value::Object(args)) => args.values()
+            Ok(serde_json::Value::Object(args)) => args
+                .values()
                 .map(|v| v.as_str().map_or_else(|| v.to_string(), String::from))
-                .collect::<Vec<_>>().join("\n"),
+                .collect::<Vec<_>>()
+                .join("\n"),
             _ => json.into(),
         };
         (name, args)
@@ -107,7 +109,9 @@ impl Athen {
             // Nothing starts by itself: work left from last time waits for the user.
             paused: AtomicBool::new(store.recover()? > 0),
             closed: AtomicBool::new(false),
-            store, folder, wake,
+            store,
+            folder,
+            wake,
             url: format!("http://{}/mcp", server.server_addr()),
             tokens: Mutex::default(),
             running: Mutex::default(),
@@ -125,7 +129,8 @@ impl Athen {
         let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
         if !agent.slug.starts_with(|c: char| c.is_ascii_alphanumeric())
             || !agent.slug.ends_with(|c: char| c.is_ascii_alphanumeric())
-            || !agent.slug.chars().all(valid) {
+            || !agent.slug.chars().all(valid)
+        {
             return Err("a slug is made of a-z, 0-9, - and _".into());
         }
         if agent.slug == USER || self.agents()?.iter().any(|a| a.slug == agent.slug) {
@@ -180,7 +185,8 @@ impl Athen {
             return Err("the message is empty".into());
         }
         let agents = self.agents()?;
-        let (known, unknown): (Vec<_>, Vec<_>) = tags(text).into_iter()
+        let (known, unknown): (Vec<_>, Vec<_>) = tags(text)
+            .into_iter()
             .filter(|t| t != sender && t != USER)
             .partition(|t| agents.iter().any(|a| a.slug == *t));
         let id = self.store.post(&channel, sender, text, &known)?;
@@ -256,13 +262,20 @@ impl Athen {
         let token = uuid::Uuid::new_v4().to_string();
         self.tokens.lock().unwrap().insert(token.clone(), (session.agent.slug.clone(), session.channel.clone()));
         let turn = Turn {
-            session, input: &input, folder: &self.folder, dir: &self.folder.join(".athen"),
-            url: &self.url, token: &token,
+            session,
+            input: &input,
+            folder: &self.folder,
+            dir: &self.folder.join(".athen"),
+            url: &self.url,
+            token: &token,
         };
         let mut child = harness::hidden(&mut harness.command(&turn)?)
             .current_dir(&self.folder)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-            .spawn().map_err(|e| format!("cannot start {}: {e}", harness.name()))?;
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot start {}: {e}", harness.name()))?;
         let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let mut stderr = child.stderr.take().unwrap();
         self.running.lock().unwrap().insert(token.clone(), child);

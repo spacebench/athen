@@ -20,8 +20,13 @@ pub trait Harness: Send + Sync {
     fn command(&self, turn: &Turn) -> Result<Command>;
     /// Have the turn with that program: start the session, or resume it when `session.id` is set,
     /// give it the input, and `emit` what happens until the end. False if it stopped before.
-    fn talk(&self, turn: &Turn, stdin: ChildStdin, stdout: ChildStdout,
-            emit: &mut dyn FnMut(Event) -> Result<()>) -> Result<bool>;
+    fn talk(
+        &self,
+        turn: &Turn,
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+        emit: &mut dyn FnMut(Event) -> Result<()>,
+    ) -> Result<bool>;
 }
 
 pub struct Turn<'a> {
@@ -136,7 +141,9 @@ impl Harness for Claude {
         let status: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
         match status["loggedIn"].as_bool() {
             Some(true) => {
-                let list = |names: &[&str]| names.iter().map(|n| Choice { value: n.to_string(), label: n.to_string() }).collect();
+                let list = |names: &[&str]| {
+                    names.iter().map(|n| Choice { value: n.to_string(), label: n.to_string() }).collect()
+                };
                 Ok(Choices {
                     models: list(&["sonnet", "opus", "haiku", "fable"]),
                     efforts: list(&["low", "medium", "high", "xhigh", "max"]),
@@ -164,24 +171,34 @@ impl Harness for Claude {
     fn command(&self, turn: &Turn) -> Result<Command> {
         let (session, agent, url, token) = (turn.session, &turn.session.agent, turn.url, turn.token);
         let config = turn.dir.join(format!("{}.{}.mcp.json", agent.slug, session.channel));
-        std::fs::write(&config, json!({"mcpServers": {"athen": {
-            "type": "http", "url": url, "alwaysLoad": true, "headers": {"Authorization": format!("Bearer {token}")}
-        }}}).to_string())?;
+        std::fs::write(
+            &config,
+            json!({"mcpServers": {"athen": {
+                "type": "http", "url": url, "alwaysLoad": true, "headers": {"Authorization": format!("Bearer {token}")}
+            }}})
+            .to_string(),
+        )?;
         let mut cmd = Command::new("claude");
         cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto"])
             .args(["--allowedTools", "mcp__athen__query,mcp__athen__post", "--strict-mcp-config"])
             // Claude Code's own messaging reaches the user's other sessions, not the team.
             .args(["--disallowedTools", "SendMessage,ListAgents"])
             .args(["--model", &agent.model, "--effort", &agent.effort])
-            .arg("--mcp-config").arg(config);
+            .arg("--mcp-config")
+            .arg(config);
         if let Some(id) = &session.id {
             cmd.args(["--resume", id]);
         }
         Ok(cmd)
     }
 
-    fn talk(&self, turn: &Turn, mut stdin: ChildStdin, stdout: ChildStdout,
-            emit: &mut dyn FnMut(Event) -> Result<()>) -> Result<bool> {
+    fn talk(
+        &self,
+        turn: &Turn,
+        mut stdin: ChildStdin,
+        stdout: ChildStdout,
+        emit: &mut dyn FnMut(Event) -> Result<()>,
+    ) -> Result<bool> {
         let _ = stdin.write_all(turn.input.as_bytes());
         drop(stdin);
         let mut result = None;
@@ -190,22 +207,28 @@ impl Harness for Claude {
             let blocks = v["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default();
             match v["type"].as_str() {
                 Some("system") if v["subtype"] == "init" => emit(Event::Session(plain(&v["session_id"])))?,
-                Some("assistant" | "user") => for b in blocks {
-                    match b["type"].as_str() {
-                        Some("text") if v["type"] == "assistant" => emit(Event::Text(plain(&b["text"])))?,
-                        Some("tool_use") => emit(Event::ToolCall(format!("{} {}",
-                            plain(&b["name"]).trim_start_matches("mcp__athen__"), b["input"])))?,
-                        Some("tool_result") => emit(Event::ToolResult(plain(&b["content"])))?,
-                        _ => {}
+                Some("assistant" | "user") => {
+                    for b in blocks {
+                        match b["type"].as_str() {
+                            Some("text") if v["type"] == "assistant" => emit(Event::Text(plain(&b["text"])))?,
+                            Some("tool_use") => emit(Event::ToolCall(format!(
+                                "{} {}",
+                                plain(&b["name"]).trim_start_matches("mcp__athen__"),
+                                b["input"]
+                            )))?,
+                            Some("tool_result") => emit(Event::ToolResult(plain(&b["content"])))?,
+                            _ => {}
+                        }
                     }
-                },
+                }
                 Some("result") => result = Some(v),
                 _ => {}
             }
         }
         match result {
-            Some(v) if v["is_error"] == true =>
-                Err(plain(if v["result"].is_string() { &v["result"] } else { &v["subtype"] }).into()),
+            Some(v) if v["is_error"] == true => {
+                Err(plain(if v["result"].is_string() { &v["result"] } else { &v["subtype"] }).into())
+            }
             result => Ok(result.is_some()),
         }
     }
@@ -215,8 +238,9 @@ impl Harness for Claude {
 fn plain(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
-        Value::Array(list) => list.iter().map(|b| b["text"].as_str().unwrap_or("[not text]"))
-            .collect::<Vec<_>>().join("\n"),
+        Value::Array(list) => {
+            list.iter().map(|b| b["text"].as_str().unwrap_or("[not text]")).collect::<Vec<_>>().join("\n")
+        }
         Value::Null => String::new(),
         other => other.to_string(),
     }
