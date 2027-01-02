@@ -1,6 +1,6 @@
-//! The MCP server: two tools, `query` and `post`, over HTTP on this machine only. Each agent
-//! has its own token, so the sender of a message is known and never declared.
-use crate::{Athen, BUS, Result};
+//! The MCP server: two tools, `query` and `post`, over HTTP on this machine only. Each session
+//! has its own token, so the sender and the channel of a message are known, never declared.
+use crate::{Athen, Result};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -15,7 +15,7 @@ pub fn serve(server: Server, athen: Arc<Athen>) {
 fn handle(mut request: Request, athen: &Athen) {
     let token = request.headers().iter().find(|h| h.field.equiv("Authorization"))
         .and_then(|h| h.value.as_str().strip_prefix("Bearer ")).unwrap_or_default();
-    let Some(slug) = athen.agent_of(token) else {
+    let Some((slug, channel)) = athen.session_of(token) else {
         return drop(request.respond(Response::empty(401)));
     };
     if *request.method() != Method::Post {
@@ -28,7 +28,7 @@ fn handle(mut request: Request, athen: &Athen) {
         return drop(request.respond(Response::empty(202))); // a notification: no answer
     }
     let mut reply = json!({"jsonrpc": "2.0", "id": call["id"]});
-    match answer(&call, &slug, athen) {
+    match answer(&call, &slug, &channel, athen) {
         Some(result) => reply["result"] = result,
         None => reply["error"] = json!({"code": -32601, "message": "unknown method or tool"}),
     }
@@ -36,7 +36,7 @@ fn handle(mut request: Request, athen: &Athen) {
     let _ = request.respond(Response::from_string(reply.to_string()).with_header(json));
 }
 
-fn answer(call: &Value, slug: &str, athen: &Athen) -> Option<Value> {
+fn answer(call: &Value, slug: &str, channel: &str, athen: &Athen) -> Option<Value> {
     let params = &call["params"];
     Some(match call["method"].as_str()? {
         "initialize" => json!({
@@ -46,7 +46,7 @@ fn answer(call: &Value, slug: &str, athen: &Athen) -> Option<Value> {
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": [
-            tool("post", "Share a message with the team. The user and the other agents only see what \
+            tool("post", "Share a message with the team, in the channel you are working in. The user and the other agents only see what \
                   you post. Writing @slug wakes that agent up to act on this message: do it only when \
                   you need something from it. To speak of an agent, to thank it or to close a \
                   conversation, write its name without the @.", "text"),
@@ -57,7 +57,7 @@ fn answer(call: &Value, slug: &str, athen: &Athen) -> Option<Value> {
             let arg = |name: &str| params["arguments"][name].as_str()
                 .ok_or_else(|| format!("missing argument: {name}").into());
             let result: Result<String> = match params["name"].as_str()? {
-                "post" => arg("text").and_then(|text| athen.post(BUS, slug, text)),
+                "post" => arg("text").and_then(|text| athen.post(channel, slug, text)),
                 "query" => arg("sql").and_then(|sql| athen.store.query(sql)),
                 _ => return None,
             };

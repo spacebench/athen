@@ -1,6 +1,6 @@
 //! The agent programs a session can run in. To add one, implement `Harness` and list it in
 //! `HARNESSES`.
-use crate::{Agent, Result};
+use crate::{Result, Session};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;
@@ -11,10 +11,10 @@ pub trait Harness: Send + Sync {
     fn efforts(&self) -> &'static [&'static str];
     /// Whether it can work on this computer; if not, what the user must do.
     fn check(&self) -> std::result::Result<(), String>;
-    /// The command for one turn: it starts the agent's session, or resumes it when
-    /// `agent.session_id` is set. The message is written to its standard input.
-    /// `dir` is a place for config files; `url` and `token` lead to the MCP server.
-    fn command(&self, agent: &Agent, dir: &Path, url: &str, token: &str) -> Result<Command>;
+    /// The command for one turn: it starts the session, or resumes it when `session.id` is set.
+    /// The message is written to its standard input. `dir` is a place for config files; `url`
+    /// and `token` lead to the MCP server.
+    fn command(&self, session: &Session, dir: &Path, url: &str, token: &str) -> Result<Command>;
     /// What one line of its output says.
     fn parse(&self, line: &str) -> Vec<Event>;
 }
@@ -71,8 +71,9 @@ impl Harness for Claude {
         }
     }
 
-    fn command(&self, agent: &Agent, dir: &Path, url: &str, token: &str) -> Result<Command> {
-        let config = dir.join(format!("{}.mcp.json", agent.slug));
+    fn command(&self, session: &Session, dir: &Path, url: &str, token: &str) -> Result<Command> {
+        let agent = &session.agent;
+        let config = dir.join(format!("{}.{}.mcp.json", agent.slug, session.channel));
         std::fs::write(&config, json!({"mcpServers": {"athen": {
             "type": "http", "url": url, "alwaysLoad": true, "headers": {"Authorization": format!("Bearer {token}")}
         }}}).to_string())?;
@@ -83,7 +84,7 @@ impl Harness for Claude {
             .args(["--disallowedTools", "SendMessage,ListAgents"])
             .args(["--model", &agent.model, "--effort", &agent.effort])
             .arg("--mcp-config").arg(config);
-        if let Some(id) = &agent.session_id {
+        if let Some(id) = &session.id {
             cmd.args(["--resume", id]);
         }
         Ok(cmd)

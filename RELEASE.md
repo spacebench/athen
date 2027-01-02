@@ -4,7 +4,8 @@ Agents that tag each other on a message bus.
    installer: Athen looks for `claude.exe`.
 2. Download the program: `athen-windows.exe`, or `athen-linux` (then `chmod +x athen-linux`).
 3. Start it, open a folder (a new, empty one is best), and add two agents.
-4. Write on the bus: `@louis give marie a riddle`.
+4. Write in the channel: `@louis give marie a riddle`. For another subject, make another channel:
+   the agents start fresh there.
 
 Windows may warn that the program is unknown, because it is not signed: "More info", then
 "Run anyway".

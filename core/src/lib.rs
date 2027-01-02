@@ -13,17 +13,17 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 pub use store::{Sqlite, Store};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// The only bus for now.
-pub const BUS: i64 = 1;
+/// The channel every project has.
+pub const GENERAL: &str = "general";
 /// The human's name on the bus.
 pub const USER: &str = "user";
-/// Agents stop waking each other after this many times, until the user writes again.
+/// Agents stop waking each other in a channel after this many times, until the user writes there.
 pub const MAX_WAKEUPS: i64 = 30;
 
 #[derive(Clone, Default, Debug)]
@@ -33,8 +33,15 @@ pub struct Agent {
     pub model: String,
     pub effort: String,
     pub prompt: String,
-    pub session_id: Option<String>,
-    pub working: bool,
+}
+
+/// An agent in a channel: this is what a tag wakes up.
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub agent: Agent,
+    pub channel: String,
+    /// The harness's own id for it, once it has started.
+    pub id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -45,7 +52,7 @@ pub struct Message {
     pub created_at: String,
 }
 
-/// One thing that happened in an agent's private session.
+/// One thing that happened in a session.
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub id: i64,
@@ -72,10 +79,10 @@ pub struct Athen {
     /// The project folder, where every agent works.
     folder: PathBuf,
     url: String,
-    tokens: Mutex<HashMap<String, String>>, // token -> slug
+    tokens: Mutex<HashMap<String, (String, String)>>, // token -> agent, channel
     paused: AtomicBool,
     closed: AtomicBool,
-    running: Mutex<HashMap<String, Child>>,
+    running: Mutex<HashMap<String, Child>>, // by token
     wake: Sender<()>,
     on_change: Box<dyn Fn() + Send + Sync>,
     _lock: File,
@@ -93,7 +100,7 @@ impl Athen {
 
         let store = Box::new(Sqlite::open(&dir.join("athen.db"))?);
         let server = tiny_http::Server::http("127.0.0.1:0")?;
-        let (wake, woken) = channel();
+        let (wake, woken) = mpsc::channel();
         let athen = Arc::new(Self {
             // Nothing starts by itself: work left from last time waits for the user.
             paused: AtomicBool::new(store.recover()? > 0),
@@ -132,27 +139,41 @@ impl Athen {
         self.store.agents()
     }
 
-    pub fn messages(&self, bus: i64) -> Result<Vec<Message>> {
-        self.store.messages(bus)
+    /// `general`, then the others. A channel exists once it has a message.
+    pub fn channels(&self) -> Result<Vec<String>> {
+        let mut channels = self.store.channels()?;
+        channels.retain(|c| c != GENERAL);
+        channels.insert(0, GENERAL.into());
+        Ok(channels)
     }
 
-    /// An agent's private session.
-    pub fn session(&self, slug: &str) -> Result<Vec<Entry>> {
-        self.store.entries(slug)
+    pub fn messages(&self, channel: &str) -> Result<Vec<Message>> {
+        self.store.messages(channel)
     }
 
-    /// Clear an agent's context: its next message starts a new session, with its name and its
-    /// starting prompt again. The bus does not change.
-    pub fn reset(&self, slug: &str) -> Result<()> {
-        if !self.store.reset(slug)? {
+    /// The sessions at work: agent and channel.
+    pub fn working(&self) -> Result<Vec<(String, String)>> {
+        self.store.working()
+    }
+
+    /// An agent's private session in a channel.
+    pub fn session(&self, slug: &str, channel: &str) -> Result<Vec<Entry>> {
+        self.store.entries(slug, channel)
+    }
+
+    /// Clear an agent's context in a channel: its next message there starts a new session, with
+    /// its name and its starting prompt again. The messages do not change.
+    pub fn reset(&self, slug: &str, channel: &str) -> Result<()> {
+        if !self.store.reset(slug, channel)? {
             return Err(format!("@{slug} is working: wait for the end of its turn").into());
         }
         (self.on_change)();
         Ok(())
     }
 
-    /// Put a message on a bus and wake up the agents it tags. Says what it did.
-    pub fn post(&self, bus: i64, sender: &str, text: &str) -> Result<String> {
+    /// Put a message in a channel and wake up the agents it tags. Says what it did.
+    pub fn post(&self, channel: &str, sender: &str, text: &str) -> Result<String> {
+        let channel = channel_name(channel).ok_or("a channel's name is made of letters, digits, - and _")?;
         if text.trim().is_empty() {
             return Err("the message is empty".into());
         }
@@ -160,7 +181,7 @@ impl Athen {
         let (known, unknown): (Vec<_>, Vec<_>) = tags(text).into_iter()
             .filter(|t| t != sender && t != USER)
             .partition(|t| agents.iter().any(|a| a.slug == *t));
-        let id = self.store.post(bus, sender, text, &known)?;
+        let id = self.store.post(&channel, sender, text, &known)?;
         let _ = self.wake.send(());
         (self.on_change)();
         let mut said = format!("Message {id} posted.");
@@ -183,9 +204,10 @@ impl Athen {
         self.paused.load(SeqCst)
     }
 
-    /// True when the agents woke each other up too many times since the user's last message.
-    pub fn exhausted(&self) -> Result<bool> {
-        Ok(self.store.wakeups_since_user()? >= MAX_WAKEUPS)
+    /// True when the agents woke each other up too many times in a channel since the user's last
+    /// message there.
+    pub fn exhausted(&self, channel: &str) -> Result<bool> {
+        Ok(self.store.wakeups_since_user(channel)? >= MAX_WAKEUPS)
     }
 
     /// Stop the agents at work. Their messages are delivered again next time.
@@ -197,41 +219,41 @@ impl Athen {
         }
     }
 
-    fn agent_of(&self, token: &str) -> Option<String> {
+    fn session_of(&self, token: &str) -> Option<(String, String)> {
         self.tokens.lock().unwrap().get(token).cloned()
     }
 
-    /// Start a turn for each agent that has messages waiting and is free. Only the dispatcher
+    /// Start a turn for each session that has messages waiting and is free. Only the dispatcher
     /// thread calls it, each time something may have changed.
     fn dispatch(self: &Arc<Self>) {
-        while !self.paused() && !self.exhausted().unwrap_or(true) {
-            let Ok(Some((agent, messages))) = self.store.claim() else { break };
+        while !self.paused() {
+            let Ok(Some((session, messages))) = self.store.claim(MAX_WAKEUPS) else { break };
             (self.on_change)();
             let athen = self.clone();
             std::thread::spawn(move || {
-                let result = athen.turn(&agent, &messages);
+                let result = athen.turn(&session, &messages);
                 if athen.closed.load(SeqCst) {
                     return; // interrupted: left as running, for `recover`
                 }
                 if let Err(e) = &result {
-                    let _ = athen.store.add_entry(&agent.slug, "error", &e.to_string());
+                    let _ = athen.store.add_entry(&session, "error", &e.to_string());
                 }
-                let _ = athen.store.finish(&agent.slug, result.is_ok());
+                let _ = athen.store.finish(&session, result.is_ok());
                 let _ = athen.wake.send(());
                 (athen.on_change)();
             });
         }
     }
 
-    /// One turn of an agent: give it its messages, record what it does, wait for the end.
-    fn turn(&self, agent: &Agent, messages: &[Message]) -> Result<()> {
-        let harness = harness::find(&agent.harness).ok_or("unknown harness")?;
-        let input = input(agent, messages);
-        self.store.add_entry(&agent.slug, "input", &input)?;
+    /// One turn of a session: give it its messages, record what it does, wait for the end.
+    fn turn(&self, session: &Session, messages: &[Message]) -> Result<()> {
+        let harness = harness::find(&session.agent.harness).ok_or("unknown harness")?;
+        let input = input(session, messages);
+        self.store.add_entry(session, "input", &input)?;
 
         let token = uuid::Uuid::new_v4().to_string();
-        self.tokens.lock().unwrap().insert(token.clone(), agent.slug.clone());
-        let mut command = harness.command(agent, &self.folder.join(".athen"), &self.url, &token)?;
+        self.tokens.lock().unwrap().insert(token.clone(), (session.agent.slug.clone(), session.channel.clone()));
+        let mut command = harness.command(session, &self.folder.join(".athen"), &self.url, &token)?;
         let mut child = harness::hidden(&mut command)
             .current_dir(&self.folder)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
@@ -239,7 +261,7 @@ impl Athen {
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
-        self.running.lock().unwrap().insert(agent.slug.clone(), child);
+        self.running.lock().unwrap().insert(token.clone(), child);
         let errors = std::thread::spawn(move || {
             let mut text = String::new();
             let _ = stderr.read_to_string(&mut text);
@@ -253,7 +275,7 @@ impl Athen {
             for event in harness.parse(&line?) {
                 let (kind, text) = match event {
                     Event::Session(id) => {
-                        self.store.set_session(&agent.slug, &id)?;
+                        self.store.set_session(session, &id)?;
                         continue;
                     }
                     Event::Error(e) => {
@@ -264,11 +286,11 @@ impl Athen {
                     Event::ToolCall(t) => ("tool_call", t),
                     Event::ToolResult(t) => ("tool_result", t),
                 };
-                self.store.add_entry(&agent.slug, kind, &text)?;
+                self.store.add_entry(session, kind, &text)?;
                 (self.on_change)();
             }
         }
-        let child = self.running.lock().unwrap().remove(&agent.slug);
+        let child = self.running.lock().unwrap().remove(&token);
         let status = child.ok_or("the session was lost")?.wait()?;
         self.tokens.lock().unwrap().remove(&token);
         let errors = errors.join().unwrap_or_default();
@@ -281,15 +303,23 @@ impl Athen {
 }
 
 /// What an agent receives when it wakes up. The first time, its name and prompt come first.
-fn input(agent: &Agent, messages: &[Message]) -> String {
+fn input(session: &Session, messages: &[Message]) -> String {
+    let (agent, channel) = (&session.agent, &session.channel);
     let mut parts = vec![];
-    if agent.session_id.is_none() {
+    if session.id.is_none() {
         parts.push(format!("You are {}.\n\n{}", agent.slug, agent.prompt));
     }
     for m in messages {
-        parts.push(format!("[Message {} from @{} to you, @{}]\n{}", m.id, m.sender, agent.slug, m.text));
+        parts.push(format!("[Message {} in #{channel} from @{} to you, @{}]\n{}", m.id, m.sender, agent.slug, m.text));
     }
     parts.join("\n\n")
+}
+
+/// A channel's name as it is kept: "#My invoices" is "my-invoices". None if it is not valid.
+pub fn channel_name(text: &str) -> Option<String> {
+    let name = text.trim().trim_start_matches('#').trim().to_lowercase().replace(' ', "-");
+    let valid = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    (!name.is_empty() && name.chars().count() <= 60 && name.chars().all(valid)).then_some(name)
 }
 
 /// The slugs tagged in a text, once each. An e-mail address is not a tag.
@@ -313,13 +343,17 @@ fn tags(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn store(name: &str) -> Sqlite {
-        let path = std::env::temp_dir().join(format!("athen-{name}-{}.db", uuid::Uuid::new_v4()));
+    fn store() -> Sqlite {
+        let path = std::env::temp_dir().join(format!("athen-{}.db", uuid::Uuid::new_v4()));
         let store = Sqlite::open(&path).unwrap();
         for slug in ["louis", "marie"] {
             store.add_agent(&Agent { slug: slug.into(), ..Agent::default() }).unwrap();
         }
         store
+    }
+
+    fn louis() -> [String; 1] {
+        ["louis".into()]
     }
 
     #[test]
@@ -328,38 +362,71 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_agent_gets_its_waiting_messages_together() {
-        let s = store("claim");
-        s.post(BUS, USER, "one", &["louis".into()]).unwrap();
-        assert_eq!(s.claim().unwrap().unwrap().1.len(), 1);
-        s.post(BUS, "marie", "two", &["louis".into()]).unwrap();
-        s.post(BUS, "marie", "three", &["louis".into()]).unwrap();
-        assert!(s.claim().unwrap().is_none(), "louis is working");
-        s.finish("louis", true).unwrap();
-        assert_eq!(s.claim().unwrap().unwrap().1.len(), 2);
-        assert_eq!(s.wakeups_since_user().unwrap(), 2);
+    fn names_channels() {
+        assert_eq!(channel_name(" #My Invoices ").as_deref(), Some("my-invoices"));
+        assert_eq!(channel_name("été_2").as_deref(), Some("été_2"));
+        for bad in ["", "#", "a/b", "..", "a.b"] {
+            assert_eq!(channel_name(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_busy_session_gets_its_waiting_messages_together() {
+        let s = store();
+        s.post(GENERAL, USER, "one", &louis()).unwrap();
+        let (session, messages) = s.claim(9).unwrap().unwrap();
+        assert_eq!(messages.len(), 1);
+        s.post(GENERAL, "marie", "two", &louis()).unwrap();
+        s.post(GENERAL, "marie", "three", &louis()).unwrap();
+        assert!(s.claim(9).unwrap().is_none(), "louis is working");
+        s.finish(&session, true).unwrap();
+        assert_eq!(s.claim(9).unwrap().unwrap().1.len(), 2);
         assert_eq!(s.recover().unwrap(), 2);
     }
 
     #[test]
-    fn a_reset_forgets_the_session_but_not_the_messages() {
-        let s = store("reset");
-        s.post(BUS, USER, "one", &["louis".into()]).unwrap();
-        s.claim().unwrap();
-        s.set_session("louis", "x").unwrap();
-        s.add_entry("louis", "text", "hello").unwrap();
-        s.add_entry("marie", "text", "hello").unwrap();
-        assert!(!s.reset("louis").unwrap(), "louis is working");
-        s.finish("louis", true).unwrap();
-        assert!(s.reset("louis").unwrap());
-        assert!(s.agents().unwrap()[0].session_id.is_none());
-        assert!(s.entries("louis").unwrap().is_empty());
-        assert_eq!((s.entries("marie").unwrap().len(), s.messages(BUS).unwrap().len()), (1, 1));
+    fn an_agent_has_a_separate_session_in_each_channel() {
+        let s = store();
+        s.post(GENERAL, USER, "one", &louis()).unwrap();
+        s.post("invoices", USER, "two", &louis()).unwrap();
+        let (general, _) = s.claim(9).unwrap().unwrap();
+        let (invoices, messages) = s.claim(9).unwrap().unwrap();
+        assert_eq!((general.channel.as_str(), invoices.channel.as_str()), (GENERAL, "invoices"));
+        assert_eq!(messages[0].text, "two");
+        s.set_session(&general, "g").unwrap();
+        s.add_entry(&invoices, "text", "hello").unwrap();
+        assert!(s.entries("louis", GENERAL).unwrap().is_empty());
+
+        s.finish(&general, true).unwrap();
+        assert_eq!(s.working().unwrap(), [("louis".into(), "invoices".into())]);
+        assert!(!s.reset("louis", "invoices").unwrap(), "louis is working there");
+        s.finish(&invoices, true).unwrap();
+        assert!(s.reset("louis", "invoices").unwrap());
+        assert!(s.entries("louis", "invoices").unwrap().is_empty());
+        assert_eq!(s.messages("invoices").unwrap().len(), 1);
+        s.post(GENERAL, USER, "three", &louis()).unwrap();
+        assert_eq!(s.claim(9).unwrap().unwrap().0.id.as_deref(), Some("g"), "the other session goes on");
+    }
+
+    #[test]
+    fn the_limit_of_wakeups_is_per_channel() {
+        let s = store();
+        for channel in [GENERAL, "invoices"] {
+            s.post(channel, USER, "go", &[]).unwrap();
+        }
+        s.post(GENERAL, "marie", "one", &louis()).unwrap();
+        s.finish(&s.claim(1).unwrap().unwrap().0, true).unwrap();
+        s.post(GENERAL, "marie", "two", &louis()).unwrap();
+        assert!(s.claim(1).unwrap().is_none());
+        s.post("invoices", "marie", "one", &louis()).unwrap();
+        assert_eq!(s.claim(1).unwrap().unwrap().0.channel, "invoices");
+        s.post(GENERAL, USER, "go on", &[]).unwrap();
+        assert_eq!(s.claim(1).unwrap().unwrap().0.channel, GENERAL);
     }
 
     #[test]
     fn agents_can_only_read() {
-        let s = store("query");
+        let s = store();
         assert_eq!(s.query("SELECT slug FROM agents").unwrap(), "slug\nlouis\nmarie");
         for sql in ["DELETE FROM agents", "VACUUM INTO 'copy.db'", "nonsense"] {
             assert!(s.query(sql).is_err(), "{sql}");
@@ -368,10 +435,12 @@ mod tests {
 
     #[test]
     fn the_first_input_has_the_prompt_and_the_next_ones_do_not() {
-        let mut a = Agent { slug: "louis".into(), prompt: "Be brief.".into(), ..Agent::default() };
+        let agent = Agent { slug: "louis".into(), prompt: "Be brief.".into(), ..Agent::default() };
+        let mut s = Session { agent, channel: GENERAL.into(), id: None };
         let m = [Message { id: 7, sender: USER.into(), text: "Hi".into(), created_at: String::new() }];
-        assert_eq!(input(&a, &m), "You are louis.\n\nBe brief.\n\n[Message 7 from @user to you, @louis]\nHi");
-        a.session_id = Some("x".into());
-        assert_eq!(input(&a, &m), "[Message 7 from @user to you, @louis]\nHi");
+        let message = "[Message 7 in #general from @user to you, @louis]\nHi";
+        assert_eq!(input(&s, &m), format!("You are louis.\n\nBe brief.\n\n{message}"));
+        s.id = Some("x".into());
+        assert_eq!(input(&s, &m), message);
     }
 }

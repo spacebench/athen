@@ -1,15 +1,15 @@
-//! The window: the agents on the left, the bus in the middle, and on the right the private
-//! session of the agent that is selected. It only calls `athen_core::Athen`.
+//! The window: the channels and the agents on the left, a channel's messages in the middle, and
+//! on the right the private session, in that channel, of the agent that is selected. It only calls `athen_core::Athen`.
 //!
 //! It starts by asking for a project folder; `athen folder` opens that one directly.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use athen_core::{Agent, Athen, BUS, Entry, Message, Result, USER, harness};
+use athen_core::{Agent, Athen, Entry, GENERAL, Message, Result, USER, channel_name, harness};
 use rune::{App, AppHandle, AppSpec, Color, Cx, El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text};
 use rune_kit::{Button, ButtonVariant, Dialog, Field, Kit, Markdown, Select, SelectAppearance, SelectState, TextArea, TextInput};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 /// What tools receive and answer can be long: the session shows the first lines, then on
@@ -17,29 +17,50 @@ use std::sync::{Arc, Mutex};
 const LINES: usize = 3;
 const SHOWN: usize = 20_000;
 
+/// What the user is looking at.
+#[derive(Clone)]
+struct Place {
+    channel: String,
+    agent: Option<String>,
+}
+
 /// What the window shows, read from the project each time something changes.
-#[derive(Default)]
 struct Snapshot {
+    place: Place,
+    channels: Vec<String>,
     agents: Vec<Agent>,
     messages: Vec<Message>,
-    /// The selected agent and its session.
-    session: Option<(String, Vec<Entry>)>,
+    /// The session of the selected agent in the channel.
+    session: Vec<Entry>,
+    /// The sessions at work: agent and channel.
+    working: Vec<(String, String)>,
     paused: bool,
     exhausted: bool,
 }
 
 impl Snapshot {
-    fn read(athen: &Athen, selected: Option<String>) -> Result<Self> {
+    fn read(athen: &Athen, place: Place) -> Result<Self> {
+        let mut channels = athen.channels()?;
+        if !channels.contains(&place.channel) {
+            channels.push(place.channel.clone()); // new: it has no message yet
+        }
         Ok(Self {
+            channels,
             agents: athen.agents()?,
-            messages: athen.messages(BUS)?,
-            session: match selected {
-                Some(slug) => Some((slug.clone(), athen.session(&slug)?)),
-                None => None,
+            messages: athen.messages(&place.channel)?,
+            session: match &place.agent {
+                Some(slug) => athen.session(slug, &place.channel)?,
+                None => vec![],
             },
+            working: athen.working()?,
             paused: athen.paused(),
-            exhausted: athen.exhausted()?,
+            exhausted: athen.exhausted(&place.channel)?,
+            place,
         })
+    }
+
+    fn works(&self, slug: &str) -> bool {
+        self.working.iter().any(|(a, c)| a == slug && *c == self.place.channel)
     }
 }
 
@@ -47,29 +68,37 @@ impl Snapshot {
 struct Project {
     name: String,
     athen: Arc<Athen>,
-    selected: Arc<Mutex<Option<String>>>,
+    place: Arc<Mutex<Place>>,
     refresh: Sender<()>,
+    snap: Snapshot,
 }
 
 impl Project {
     /// Open the project of a folder, or create it, and keep the window's snapshot up to date.
     fn open(folder: &Path, handle: AppHandle<State>) -> Result<Self> {
-        let (refresh, changed) = channel();
+        let (refresh, changed) = mpsc::channel();
         let ping = Mutex::new(refresh.clone());
         let athen = Athen::open(folder, move || { let _ = ping.lock().unwrap().send(()); })?;
-        let selected = Arc::new(Mutex::new(None));
-        let (a, sel) = (athen.clone(), selected.clone());
+        let start = Place { channel: GENERAL.into(), agent: None };
+        let snap = Snapshot::read(&athen, start.clone())?;
+        let place = Arc::new(Mutex::new(start));
+        let (a, shown) = (athen.clone(), place.clone());
         std::thread::spawn(move || {
             while changed.recv().is_ok() {
                 while changed.try_recv().is_ok() {} // several changes, one refresh
-                let slug = sel.lock().unwrap().clone();
-                if let Ok(snap) = Snapshot::read(&a, slug) {
-                    handle.update(move |s, _| s.snap = snap);
+                let place = shown.lock().unwrap().clone();
+                if let Ok(snap) = Snapshot::read(&a, place) {
+                    handle.update(move |s, _| if let Some(p) = &mut s.project { p.snap = snap });
                 }
             }
         });
         let name = std::path::absolute(folder)?.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into();
-        Ok(Self { name, athen, selected, refresh })
+        Ok(Self { name, athen, place, refresh, snap })
+    }
+
+    fn go(&self, change: impl FnOnce(&mut Place)) {
+        change(&mut self.place.lock().unwrap());
+        let _ = self.refresh.send(());
     }
 }
 
@@ -82,8 +111,9 @@ struct State {
     unfolded: HashSet<i64>,
     /// The agent whose reset waits for a confirmation.
     resetting: Option<String>,
-    snap: Snapshot,
     draft: TextEdit,
+    /// The channel being named.
+    new_channel: TextEdit,
     notice: String,
     form: Option<Form>,
     /// The form's menus: harness, model, effort.
@@ -119,7 +149,6 @@ impl State {
     fn open(&mut self, folder: &Path) {
         match Project::open(folder, self.handle.clone()) {
             Ok(project) => {
-                self.snap = Snapshot::read(&project.athen, None).unwrap_or_default();
                 self.project = Some(project);
                 self.notice.clear();
             }
@@ -130,23 +159,40 @@ impl State {
     fn select(&mut self, slug: Option<String>) {
         let Some(project) = &self.project else { return };
         self.resetting = None;
-        *project.selected.lock().unwrap() = slug;
-        let _ = project.refresh.send(());
+        project.go(|place| place.agent = slug);
     }
 
-    /// The first press asks, the second one clears the agent's context.
+    fn enter(&mut self, channel: String) {
+        let Some(project) = &self.project else { return };
+        self.resetting = None;
+        self.notice.clear();
+        self.draft.focused = true;
+        project.go(|place| place.channel = channel);
+    }
+
+    fn add_channel(&mut self) {
+        match channel_name(&self.new_channel.text) {
+            Some(channel) => {
+                self.new_channel = TextEdit::new("");
+                self.enter(channel);
+            }
+            None => self.notice = "A channel's name is made of letters, digits, - and _.".into(),
+        }
+    }
+
+    /// The first press asks, the second one clears the agent's context in this channel.
     fn reset(&mut self, slug: &str) {
         let Some(project) = &self.project else { return };
         if self.resetting.take().as_deref() != Some(slug) {
             self.resetting = Some(slug.into());
-        } else if let Err(e) = project.athen.reset(slug) {
+        } else if let Err(e) = project.athen.reset(slug, &project.snap.place.channel) {
             self.notice = e.to_string();
         }
     }
 
     fn send(&mut self) {
         let Some(project) = &self.project else { return };
-        match project.athen.post(BUS, USER, &self.draft.text) {
+        match project.athen.post(&project.snap.place.channel, USER, &self.draft.text) {
             Ok(said) => {
                 self.notice = if said.contains('@') { said } else { format!("{said} Nobody is tagged: write @name to wake an agent.") };
                 self.draft = TextEdit::new("");
@@ -164,7 +210,6 @@ impl State {
             model: form.model.clone(),
             effort: form.effort.clone(),
             prompt: form.prompt.text.trim().into(),
-            ..Agent::default()
         };
         match project.athen.add_agent(&agent) {
             Ok(()) => self.form = None,
@@ -179,10 +224,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let Some(project) = &s.project else { return start(s, k) };
     let mut layer = vec![];
     let mut body = row().w_full().h_full().fill(k.c.page)
-        .child(agents(s, &project.name, k, dark).key("agents-pane"))
-        .child(bus(s, k, dark).key("bus-pane"));
-    if let Some((slug, entries)) = &s.snap.session {
-        body = body.child(session(s, slug, entries, k, dark).key("session-pane"));
+        .child(sidebar(s, project, k, dark).key("sidebar"))
+        .child(channel(s, &project.snap, k, dark).key("channel-pane"));
+    if let Some(slug) = &project.snap.place.agent {
+        body = body.child(session(s, &project.snap, slug, k, dark).key("session-pane"));
     }
     if let Some(form) = &s.form {
         form_dialog(s, form, k, &mut layer);
@@ -208,54 +253,70 @@ fn start(s: &State, k: &Kit) -> El {
         .child(text(s.notice.clone()).font(k.ty.small).color(k.c.danger.fg).max_w(600.0).wrap())
 }
 
-fn agents(s: &State, project: &str, k: &Kit, dark: bool) -> El {
-    let selected = s.snap.session.as_ref().map(|(slug, _)| slug.as_str());
-    let mut list = col().key("agents").w_full().grow(1.0).min_h(0.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
-    for a in &s.snap.agents {
-        let (slug, on) = (a.slug.clone(), selected == Some(&a.slug));
-        let dot = el().size(8.0, 8.0).radius(4.0).fill(if a.working { k.c.success.fg } else { k.c.border_base });
-        let name = row().w_full().gap(8.0).items_center()
-            .child(text(format!("@{}", a.slug)).font(k.ty.ui_medium).color(hue(&a.slug, dark)).grow(1.0).truncate())
-            .child(dot);
+fn sidebar(s: &State, project: &Project, k: &Kit, dark: bool) -> El {
+    let snap = &project.snap;
+    let title = |label: &str| text(label).font(k.ty.small_medium).color(k.c.text_faint).px(8.0);
+    let dot = |on: bool| el().size(8.0, 8.0).radius(4.0).fill(if on { k.c.success.fg } else { k.c.border_base });
+    let item = |key: String, on: bool| col().key(key).role("button").focusable(true).w_full().px(8.0).py(6.0).gap(2.0)
+        .radius(6.0).fill(if on { k.c.layer_03 } else { k.c.layer_01 }).hover(k.c.hover);
+    let line = |name: El, on: bool| row().w_full().gap(8.0).items_center()
+        .child(name.font(k.ty.ui_medium).grow(1.0).truncate()).child(dot(on));
+
+    let mut channels = col().key("channels").w_full().shrink().min_h(32.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
+    for c in &snap.channels {
+        let (name, on) = (c.clone(), *c == snap.place.channel);
+        channels = channels.child(item(format!("channel-{c}"), on).label(format!("Channel {c}"))
+            .child(line(text(format!("# {c}")).color(k.c.text_base), snap.working.iter().any(|(_, w)| w == c)))
+            .on_press(move |s: &mut State| s.enter(name.clone())));
+    }
+    let new = TextInput::new(&s.new_channel).label("New channel").placeholder("New channel").width(None)
+        .on_edit(|s: &mut State| &mut s.new_channel)
+        .on_submit(|s: &mut State, _: &mut Tx| s.add_channel()).build(k).key("new-channel");
+
+    let mut agents = col().key("agents").w_full().grow(1.0).min_h(200.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
+    for a in &snap.agents {
+        let (slug, on) = (a.slug.clone(), snap.place.agent.as_ref() == Some(&a.slug));
         let about = format!("{} · {} · {}", a.harness, a.model, a.effort);
-        list = list.child(col().key(format!("agent-{slug}")).role("button").label(format!("Session of {slug}"))
-            .focusable(true).w_full().padding(8.0).gap(2.0).radius(6.0)
-            .fill(if on { k.c.layer_03 } else { k.c.layer_01 }).hover(k.c.hover)
-            .child(name)
+        agents = agents.child(item(format!("agent-{slug}"), on).label(format!("Session of {slug}"))
+            .child(line(text(format!("@{slug}")).color(hue(&slug, dark)), snap.works(&slug)))
             .child(text(about).font(k.ty.small).color(k.c.text_muted).truncate())
             .on_press(move |s: &mut State| s.select((!on).then(|| slug.clone()))));
     }
     col().w(220.0).h_full().padding(12.0).gap(10.0).fill(k.c.layer_01)
-        .child(text(project).font(k.ty.body_medium).color(k.c.text_base).truncate())
-        .child(list)
+        .child(text(project.name.clone()).font(k.ty.body_medium).color(k.c.text_base).px(8.0).truncate())
+        .child(title("Channels"))
+        .child(channels)
+        .child(new)
+        .child(title("Agents").pt(8.0))
+        .child(agents)
         .child(Button::new("Add an agent").variant(ButtonVariant::Neutral)
             .on_press(|s: &mut State| s.form = Some(Form::new(harness::HARNESSES[0]))).build(k).key("add-agent"))
 }
 
-fn bus(s: &State, k: &Kit, dark: bool) -> El {
+fn channel(s: &State, snap: &Snapshot, k: &Kit, dark: bool) -> El {
     let status = if !s.problem.is_empty() {
         &s.problem
-    } else if s.snap.paused {
+    } else if snap.paused {
         "Paused: nobody is woken up"
-    } else if s.snap.exhausted {
-        "Too many wake-ups in a row: write a message to go on"
+    } else if snap.exhausted {
+        "Too many wake-ups in a row here: write a message to go on"
     } else {
         ""
     };
-    let pause = s.snap.paused;
+    let pause = snap.paused;
     let header = row().w_full().items_center().gap(12.0)
-        .child(text("Message bus").font(k.ty.body_medium).color(k.c.text_base))
+        .child(text(format!("# {}", snap.place.channel)).font(k.ty.body_medium).color(k.c.text_base))
         .child(text(status).font(k.ty.small).color(k.c.warning.fg).grow(1.0).truncate())
         .child(Button::new(if pause { "Resume" } else { "Pause" })
             .variant(if pause { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
             .on_press(move |s: &mut State| if let Some(p) = &s.project { p.athen.set_paused(!pause) }).build(k).key("pause"));
 
-    let mut list = col().key("messages").w_full().grow(1.0).min_h(0.0).gap(16.0).scroll(ScrollSpec::stick_bottom());
-    if s.snap.messages.is_empty() {
-        list = list.child(text("Add agents, then write to them here. Tag one with @name to wake it up.")
+    let mut list = col().key(format!("messages-{}", snap.place.channel)).w_full().grow(1.0).min_h(0.0).gap(16.0).scroll(ScrollSpec::stick_bottom());
+    if snap.messages.is_empty() {
+        list = list.child(text("Tag an agent with @name to wake it up. In each channel, it has a session of its own.")
             .font(k.ty.ui).color(k.c.text_muted).wrap());
     }
-    for m in &s.snap.messages {
+    for m in &snap.messages {
         let time = m.created_at.get(11..16).unwrap_or_default();
         list = list.child(col().key(format!("message-{}", m.id)).w_full().gap(2.0)
             .child(row().gap(8.0).items_center()
@@ -277,20 +338,21 @@ fn bus(s: &State, k: &Kit, dark: bool) -> El {
         .child(composer)
 }
 
-fn session(s: &State, slug: &str, entries: &[Entry], k: &Kit, dark: bool) -> El {
-    let (asked, working) = (s.resetting.as_deref() == Some(slug), s.snap.agents.iter().any(|a| a.slug == slug && a.working));
+fn session(s: &State, snap: &Snapshot, slug: &str, k: &Kit, dark: bool) -> El {
+    let (asked, working) = (s.resetting.as_deref() == Some(slug), snap.works(slug));
+    let entries = &snap.session;
     let name = slug.to_string();
     let reset = Button::new(if asked { "Clear its context?" } else { "Reset" })
         .variant(if asked { ButtonVariant::Danger } else { ButtonVariant::Ghost }).disabled(working || entries.is_empty())
         .on_press(move |s: &mut State| s.reset(&name)).build(k).key("reset");
     let header = row().w_full().items_center().gap(8.0)
-        .child(text(format!("Session of @{slug}")).font(k.ty.body_medium).color(hue(slug, dark)).grow(1.0).truncate())
+        .child(text(format!("@{slug} in #{}", snap.place.channel)).font(k.ty.body_medium).color(hue(slug, dark)).grow(1.0).truncate())
         .child(reset)
         .child(Button::new("Close").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.select(None)).build(k));
-    let mut list = col().key(format!("session-{slug}")).w_full().grow(1.0).min_h(0.0).gap(10.0)
+    let mut list = col().key(format!("session-{slug}-{}", snap.place.channel)).w_full().grow(1.0).min_h(0.0).gap(10.0)
         .scroll(ScrollSpec::stick_bottom());
     if entries.is_empty() {
-        list = list.child(text("Nothing yet: this agent starts when it is tagged.")
+        list = list.child(text("Nothing yet: this session starts when the agent is tagged in this channel.")
             .font(k.ty.ui).color(k.c.text_muted).wrap());
     }
     for e in entries {
@@ -309,7 +371,7 @@ fn entry(e: &Entry, unfolded: bool, k: &Kit) -> El {
         "input" => card("Woken up with", k.c.text_muted).child(words(&e.text)),
         "text" => words(&e.text).px(10.0),
         "tool_call" => match e.tool() {
-            ("post", message) => card("Posted on the bus", k.c.text_accent).child(words(&message)),
+            ("post", message) => card("Posted in the channel", k.c.text_accent).child(words(&message)),
             (name, args) => col().px(10.0).gap(2.0)
                 .child(text(name).font(k.ty.small_medium).color(k.c.text_muted))
                 .child(long(e.id, &args, unfolded, k)),
@@ -386,9 +448,8 @@ fn main() {
         min_size: Some((760.0, 420.0)),
         scenes: &[
             ("session", |s| {
-                let slug = s.snap.agents.first().map(|a| a.slug.clone());
-                let Some(project) = &s.project else { return };
-                s.snap = Snapshot::read(&project.athen, slug).unwrap_or_default();
+                let slug = s.project.as_ref().and_then(|p| p.snap.agents.first()).map(|a| a.slug.clone());
+                s.select(slug);
             }),
             ("new-agent", |s| s.form = Some(Form::new(harness::HARNESSES[0]))),
         ],
@@ -407,7 +468,7 @@ fn main() {
             problem: String::new(),
             unfolded: HashSet::new(),
             resetting: None,
-            snap: Snapshot::default(),
+            new_channel: TextEdit::new(""),
             draft: TextEdit::new(""),
             notice: String::new(),
             form: None,

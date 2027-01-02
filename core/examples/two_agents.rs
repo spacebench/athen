@@ -1,6 +1,6 @@
 //! The smallest interface: two agents, one message, no window. It uses real Claude sessions.
 //! cargo run -p athen-core --example two_agents -- some/empty/folder
-use athen_core::{Agent, Athen, BUS, USER};
+use athen_core::{Agent, Athen, GENERAL, USER};
 use std::time::Duration;
 
 fn main() -> athen_core::Result<()> {
@@ -12,17 +12,17 @@ fn main() -> athen_core::Result<()> {
             model: "sonnet".into(), effort: "low".into(), ..Agent::default()
         })?;
     }
-    athen.post(BUS, USER, "@louis give @marie a short riddle. When she answers, tell me if she is right.")?;
+    athen.post(GENERAL, USER, "@louis give @marie a short riddle. When she answers, tell me if she is right.")?;
     std::thread::sleep(Duration::from_secs(2));
-    while athen.agents()?.iter().any(|a| a.working) {
+    while !athen.working()?.is_empty() {
         std::thread::sleep(Duration::from_secs(1));
     }
-    for m in athen.messages(BUS)? {
+    for m in athen.messages(GENERAL)? {
         println!("@{}: {}\n", m.sender, m.text);
     }
     for slug in ["louis", "marie"] {
         println!("--- session of {slug}");
-        for e in athen.session(slug)? {
+        for e in athen.session(slug, GENERAL)? {
             println!("[{}] {}", e.kind, e.text);
         }
     }
