@@ -14,9 +14,9 @@ An MCP tool does what its arguments say: no default that depends on the context.
 
 Try things with real Claude agents, in an empty folder with made-up data. Use Antigravity and Vibe only to test their own harness.
 
-The window is also the web page: `gui` must compile for both. Check the web with `cargo check -p athen-gui --target wasm32-unknown-unknown`. A client only uses the API, never `core`.
+The window is a client: it only uses the API, even for a folder of the computer. Opening a folder must stay one click, with no server or key to think about.
 
-Security is a priority: read the "Security" part of the README before changing `keys.rs`, `server.rs` or `link.rs`, keep the tests that attack them, and never write a key in a log, an error or the database. Run `cargo audit` when dependencies change. In the window on a computer, the user must never see or manage a key.
+Security is a priority: read the "Security" part of the README before changing `keys.rs`, `server.rs` or `link.rs`, keep the tests that attack them, and never write a key in a log, an error or the database. Run `cargo audit` when dependencies change.
 
 Never cut lines inside a Markdown paragraph. `RELEASE.md` is the text of the release page, which shows every line break.
 

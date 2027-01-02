@@ -3,4 +3,3 @@ target/
 *.db-shm
 *.db-wal
 .athen/
-web/

@@ -1,6 +1,6 @@
 //! Athen: agents that tag each other on a message bus.
 //!
-//! This is the server. `Athen` is the whole system; its clients (the window, the web page) use it through
+//! This is the server. `Athen` is the whole system; its clients, such as the window, use it through
 //! the API in `athen_api`.
 mod acp;
 pub mod harness;
@@ -12,7 +12,7 @@ mod store;
 pub use athen_api::*;
 use harness::{Event, Turn};
 use keys::Keys;
-pub use server::File as PageFile;
+pub use keys::{make_private_folder, write_private};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
@@ -60,8 +60,8 @@ pub struct Athen {
 
 impl Athen {
     /// Open the project in `folder`, and start its server, on a free port if `port` is 0, and its
-    /// dispatcher. `page` has the files of the web page.
-    pub fn open(folder: &Path, port: u16, page: &'static [PageFile]) -> Result<Arc<Self>> {
+    /// dispatcher.
+    pub fn open(folder: &Path, port: u16) -> Result<Arc<Self>> {
         let folder = std::path::absolute(folder)?;
         let dir = folder.join(".athen");
         keys::make_private_folder(&dir)?;
@@ -96,7 +96,7 @@ impl Athen {
             _lock: lock,
         });
         let a = athen.clone();
-        std::thread::spawn(move || server::serve(server, a, page));
+        std::thread::spawn(move || server::serve(server, a));
         let a = athen.clone();
         std::thread::spawn(move || woken.iter().for_each(|()| a.dispatch()));
         Ok(athen)
@@ -557,7 +557,7 @@ mod tests {
     #[test]
     fn agents_open_channels_and_write_in_the_others() {
         let folder = std::env::temp_dir().join(format!("athen-{}", new_epoch()));
-        let a = Athen::open(&folder, 0, &[]).unwrap();
+        let a = Athen::open(&folder, 0).unwrap();
         a.set_paused(true);
         a.store.add_agent(&Agent { slug: "louis".into(), ..Agent::default() }).unwrap();
         assert!(a.post_from(GENERAL, "invoices", "louis", "hi").is_err(), "it does not exist");
@@ -629,7 +629,7 @@ mod tests {
     fn the_server_refuses_what_it_should() {
         use std::io::{Read, Write};
         let folder = std::env::temp_dir().join(format!("athen-{}", new_epoch()));
-        let a = Athen::open(&folder, 0, &[("index.html", "text/html", b"page")]).unwrap();
+        let a = Athen::open(&folder, 0).unwrap();
         let host = a.address.trim_start_matches("http://").to_string();
         let ask = |request: String| {
             let mut stream = std::net::TcpStream::connect(&host).unwrap();
@@ -652,14 +652,11 @@ mod tests {
         assert_eq!(post("/api/act", &user), "415", "a plain form");
         assert_eq!(post("/api/act", &format!("{user}{json}\r\nOrigin: https://evil.example")), "403", "another site");
         assert_eq!(post("/api/act", &format!("{user}{json}\r\nOrigin: null")), "403", "a hidden one");
-        assert_eq!(post("/api/act", &format!("{user}{json}\r\nOrigin: http://{host}")), "400", "the page itself");
+        assert_eq!(post("/api/act", &format!("{user}{json}\r\nOrigin: http://{host}")), "400", "its own address");
         assert_eq!(code(format!("GET /api/look HTTP/1.1{user}")), "405");
-        for path in ["/.athen/api-key", "/../.athen/api-key", "/%2e%2e/.athen/athen.db", "//etc/passwd"] {
+        for path in ["/", "/.athen/api-key", "/../.athen/api-key", "/%2e%2e/.athen/athen.db", "//etc/passwd"] {
             assert_eq!(code(format!("GET {path} HTTP/1.1{user}")), "404", "{path}");
         }
-        let page = ask("GET / HTTP/1.1".into());
-        assert!(page.contains("Content-Security-Policy: default-src 'none'") && page.contains("X-Frame-Options: DENY"));
-
         // Many wrong keys at once: one of them waits, the others are sent away, and the right one never waits.
         let start = Instant::now();
         let codes: Vec<_> = std::thread::scope(|s| {
@@ -682,7 +679,7 @@ mod tests {
     #[test]
     fn a_client_looks_and_acts_with_the_key_only() {
         let folder = std::env::temp_dir().join(format!("athen-{}", new_epoch()));
-        let a = Athen::open(&folder, 0, &[("index.html", "text/html", b"page")]).unwrap();
+        let a = Athen::open(&folder, 0).unwrap();
         a.set_paused(true);
         a.store.add_agent(&Agent { slug: "louis".into(), ..Agent::default() }).unwrap();
         let (address, key) = (a.address.trim_start_matches("http://").to_string(), a.window_key().to_string());
@@ -704,7 +701,6 @@ mod tests {
 
         assert_eq!(ask("/api/act", "wrong", "{}".into()).0, "401");
         assert_eq!(ask("/api/act", &key, "{}".into()).0, "400");
-        assert_eq!(ask("/", "", String::new()), ("200".into(), "page".into()));
         assert_eq!(ask("/.athen/api-key", "", String::new()).0, "404");
 
         act(Action::Post { channel: GENERAL.into(), text: "one".into() }).unwrap();

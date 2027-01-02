@@ -1,13 +1,11 @@
 //! When the server is in this program: `athen serve`, or a folder opened in the window.
 use crate::State;
 use crate::link::Link;
-use athen_core::{Athen, PageFile};
+use athen_core::Athen;
 use rune::{FileDialogOptions, Tx};
 use std::io::IsTerminal;
 use std::path::Path;
 
-/// The web page, made by `web.sh`.
-const PAGE: &[PageFile] = include!(concat!(env!("OUT_DIR"), "/page.rs"));
 const PORT: u16 = 4242;
 
 /// `athen serve folder [port]`: the server alone, until it is stopped.
@@ -15,7 +13,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     let usage = "usage: athen serve folder [port]";
     let folder = args.first().ok_or(usage)?;
     let port = args.get(1).map_or(Ok(PORT), |p| p.parse()).map_err(|_| usage)?;
-    let athen = Athen::open(Path::new(folder), port, PAGE).map_err(|e| e.to_string())?;
+    let athen = Athen::open(Path::new(folder), port).map_err(|e| e.to_string())?;
     if !athen.has_api_key() {
         // Shown to someone who is there to read it, never written in the logs of a service.
         if !std::io::stdout().is_terminal() {
@@ -25,9 +23,6 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     }
     athen.check_programs();
     println!("Athen is running at {}", athen.address());
-    if PAGE.is_empty() {
-        println!("(this program was built without the web page: see web.sh)");
-    }
     loop {
         std::thread::park();
     }
@@ -37,7 +32,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
 /// one no longer does. It is shown here only, never in what the server writes.
 pub fn key(args: &[String]) -> Result<(), String> {
     let folder = args.first().ok_or("usage: athen key folder")?;
-    eprintln!("The API key of this project, to paste once in your browser:");
+    eprintln!("The API key of this project, to paste once in the Athen of your computer:");
     println!("{}", Athen::new_api_key(Path::new(folder)).map_err(|e| e.to_string())?);
     eprintln!("Athen cannot show it again. If you lose it, \"athen key {folder}\" makes a new one.");
     Ok(())
@@ -54,11 +49,12 @@ pub fn choose_folder(_: &mut State, tx: &mut Tx) {
 impl State {
     /// Start a server in this program for the project of a folder, and connect to it.
     pub fn open(&mut self, folder: &Path) {
-        match Athen::open(folder, 0, PAGE) {
+        match Athen::open(folder, 0) {
             Ok(athen) => {
                 athen.check_programs();
-                self.connect(Link::new(athen.address(), athen.window_key()).expect("the server is here"));
-                self.close = Some(Box::new(move || athen.close()));
+                let link = Link::new(athen.address(), athen.window_key()).expect("the server is here");
+                self.close = Some(Box::new(move || athen.close())); // also says that there is nothing to remember
+                self.connect(link);
             }
             Err(e) => self.notice = format!("Cannot open {}: {e}", folder.display()),
         }

@@ -40,8 +40,6 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
- "wasm-bindgen",
- "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -1526,16 +1524,6 @@ dependencies = [
  "rustversion",
  "wasm-bindgen-macro",
  "wasm-bindgen-shared",
-]
-
-[[package]]
-name = "wasm-bindgen-futures"
-version = "0.4.82"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea6b7d02f901da6ac4d265b1bbac82ff476baa0d71c44dc2d11b932ba7b40729"
-dependencies = [
- "js-sys",
- "wasm-bindgen",
 ]
 
 [[package]]

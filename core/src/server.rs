@@ -1,5 +1,5 @@
-//! The HTTP server, on this machine only: the tools of the agents (`/mcp`), the API of the clients
-//! (`/api/look` and `/api/act`, see `athen_api`), and the web page.
+//! The HTTP server, on this machine only: the tools of the agents (`/mcp`), and the API of the
+//! clients (`/api/look` and `/api/act`, see `athen_api`).
 //!
 //! It has no encryption of its own, so it never listens to the network. To use it from elsewhere, bring its
 //! port to your computer with SSH, or put an HTTPS proxy before it.
@@ -11,54 +11,29 @@ use std::sync::Arc;
 use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, ResponseBox, Server};
 
-/// A file of the web page: its path, its type, and its content compressed with gzip.
-pub type File = (&'static str, &'static str, &'static [u8]);
-
 /// How long a client waits for something new before it asks again.
 const WAIT: Duration = Duration::from_secs(25);
 /// More than any message needs.
 const MAX_BODY: u64 = 10_000_000;
 
-/// What the page can do: run its own code and talk to this server, nothing else.
-const PAGE_RULES: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; \
-    font-src 'self'; img-src 'self' blob: data:; style-src 'unsafe-inline'; worker-src 'self' blob:; \
-    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-
-pub(crate) fn serve(server: Server, athen: Arc<Athen>, page: &'static [File]) {
+pub(crate) fn serve(server: Server, athen: Arc<Athen>) {
     for mut request in server.incoming_requests() {
         let athen = athen.clone();
         std::thread::spawn(move || {
-            let mut answer = answer(&mut request, &athen, page);
-            for (name, value) in [
-                ("X-Content-Type-Options", "nosniff"),
-                ("Referrer-Policy", "no-referrer"),
-                ("Cross-Origin-Resource-Policy", "same-origin"),
-                ("Cross-Origin-Opener-Policy", "same-origin"),
-                ("X-Frame-Options", "DENY"),
-                ("Content-Security-Policy", PAGE_RULES),
-            ] {
-                answer.add_header(header(name, value));
-            }
+            let mut answer = answer(&mut request, &athen);
+            answer.add_header(header("X-Content-Type-Options", "nosniff"));
             let _ = request.respond(answer);
         });
     }
 }
 
-fn answer(request: &mut Request, athen: &Athen, page: &'static [File]) -> ResponseBox {
-    // The page names its big files with their version: the browser can keep them.
-    let cache = if request.url().contains("?v=") { "max-age=31536000, immutable" } else { "no-cache" };
+fn answer(request: &mut Request, athen: &Athen) -> ResponseBox {
     let path = request.url().split(['?', '#']).next().unwrap_or_default().to_string();
     if !matches!(path.as_str(), "/mcp" | "/api/look" | "/api/act") {
-        let name = if path == "/" { "index.html" } else { path.trim_start_matches('/') };
-        let Some((_, kind, content)) = page.iter().find(|(p, ..)| *p == name) else { return code(404) };
-        return Response::from_data(*content)
-            .with_header(header("Content-Type", kind))
-            .with_header(header("Content-Encoding", "gzip"))
-            .with_header(header("Cache-Control", cache))
-            .boxed();
+        return code(404);
     }
 
-    // Another site, open in the same browser, has no business here.
+    // A web site, open in a browser of this machine, has no business here.
     if let Some(origin) = value(request, "Origin") {
         let site = origin.split_once("://").map(|(_, host)| host.to_string());
         if site.is_none() || site != value(request, "Host") {

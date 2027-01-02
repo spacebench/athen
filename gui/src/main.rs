@@ -1,7 +1,7 @@
 //! The window: the agents and the channels on the left, a channel's messages in the middle, and
 //! on the right the private session, in that channel, of the agent that is selected.
 //!
-//! It is a client: it only talks to a server, with `link`. The same code is the web page.
+//! It is a client: it only talks to a server, with `link`.
 //!
 //! - `athen` asks for a project folder, or for a server to connect to;
 //! - `athen folder` opens that one: the server is then in this program, and ends with it;
@@ -9,7 +9,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod link;
-#[cfg(not(target_arch = "wasm32"))]
 mod server;
 
 use athen_api::{Action, Agent, Choice, Choices, Entry, GENERAL, Look, Problem, View};
@@ -30,9 +29,6 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 /// demand this many characters.
 const LINES: usize = 3;
 const SHOWN: usize = 20_000;
-
-/// In a browser, the server is the one that gave the page.
-const WEB: bool = cfg!(target_arch = "wasm32");
 
 /// What the window shows: a channel, perhaps an agent's session in it, and what the server said.
 struct Shown {
@@ -69,7 +65,8 @@ struct State {
     close: Option<Box<dyn Fn()>>,
     /// Why the server does not answer any more.
     lost: Option<String>,
-    /// The server to connect to.
+    /// The server to connect to, asked only to who wants one.
+    elsewhere: bool,
     address: TextEdit,
     key: TextEdit,
     /// Its command was just copied.
@@ -136,10 +133,9 @@ impl State {
         }
     }
 
-    /// Leave the server, and forget its key.
+    /// Leave the server. It is still remembered.
     fn disconnect(&mut self) {
         if let Some(project) = self.project.take() {
-            project.link.forget();
             project.turn.fetch_add(1, SeqCst);
         }
         self.lost = None;
@@ -152,8 +148,11 @@ impl State {
         let Some(project) = &mut self.project else { return };
         if self.lost.take().is_some() || project.shown.is_none() {
             self.notice.clear();
-            self.key = TextEdit::new(""); // it is no longer needed here
-            project.link.keep();
+            if self.close.is_none()
+                && let Err(e) = project.link.remember()
+            {
+                self.notice = format!("Connected, but this server will not be remembered: {e}.");
+            }
         }
         if let (false, Some(had)) = (whole, project.shown.take()) {
             view.messages.splice(0..0, had.view.messages);
@@ -341,41 +340,48 @@ fn start(s: &State, k: &Kit) -> El {
         .gap(14.0)
         .fill(k.c.page)
         .child(text("Athen").font(rune::TextStyle::new(28.0, 560.0).lh(36.0)).color(k.c.text_base));
-    #[cfg(not(target_arch = "wasm32"))]
-    let screen = screen
-        .child(note("Choose the folder your agents will work in, or create a new one."))
-        .child(
-            Button::new("Open a folder")
-                .variant(ButtonVariant::Contrast)
-                .on_press(server::choose_folder)
+    let screen = screen.child(note("Choose the folder your agents will work in, or create a new one.")).child(
+        Button::new("Open a folder")
+            .variant(ButtonVariant::Contrast)
+            .on_press(server::choose_folder)
+            .build(k)
+            .key("open"),
+    );
+    let screen = if s.elsewhere {
+        screen
+            .child(note("Or connect to your server:").mt(24.0))
+            .child(
+                TextInput::new(&s.address)
+                    .label("Address")
+                    .placeholder("Address, such as https://my-server.example")
+                    .width(Some(320.0))
+                    .on_edit(|s: &mut State| &mut s.address)
+                    .on_submit(|s: &mut State, _: &mut Tx| s.connect_from_form())
+                    .build(k)
+                    .key("address"),
+            )
+            .child(
+                TextInput::new(&s.key)
+                    .label("API key")
+                    .placeholder("API key, given by \"athen serve\"")
+                    .secure()
+                    .width(Some(320.0))
+                    .on_edit(|s: &mut State| &mut s.key)
+                    .on_submit(|s: &mut State, _: &mut Tx| s.connect_from_form())
+                    .build(k)
+                    .key("key"),
+            )
+            .child(Button::new("Connect").on_press(|s: &mut State| s.connect_from_form()).build(k).key("connect"))
+    } else {
+        screen.child(
+            Button::new("Connect to a server")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State| s.elsewhere = true)
                 .build(k)
-                .key("open"),
+                .key("elsewhere"),
         )
-        .child(note("Or connect to a server:").mt(24.0));
-    screen
-        .children((!WEB).then(|| {
-            TextInput::new(&s.address)
-                .label("Address")
-                .placeholder("Address")
-                .width(Some(320.0))
-                .on_edit(|s: &mut State| &mut s.address)
-                .on_submit(|s: &mut State, _: &mut Tx| s.connect_from_form())
-                .build(k)
-                .key("address")
-        }))
-        .child(
-            TextInput::new(&s.key)
-                .label("API key")
-                .placeholder("API key, given by \"athen serve\"")
-                .secure()
-                .width(Some(320.0))
-                .on_edit(|s: &mut State| &mut s.key)
-                .on_submit(|s: &mut State, _: &mut Tx| s.connect_from_form())
-                .build(k)
-                .key("key"),
-        )
-        .child(Button::new("Connect").on_press(|s: &mut State| s.connect_from_form()).build(k).key("connect"))
-        .child(note(&s.notice).max_w(600.0).wrap())
+    };
+    screen.child(note(&s.notice).max_w(600.0).wrap())
 }
 
 /// What prevents the agents from running, with the command to paste.
@@ -820,20 +826,17 @@ fn hue(slug: &str, dark: bool) -> Color {
 }
 
 fn main() {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let args: Vec<_> = std::env::args().skip(1).collect();
-        let done = match args.first().map(String::as_str) {
-            Some("serve") => Some(server::serve(&args[1..])),
-            Some("key") => Some(server::key(&args[1..])),
-            _ => None,
-        };
-        if let Some(done) = done {
-            return done.unwrap_or_else(|e| {
-                eprintln!("{e}");
-                std::process::exit(1);
-            });
-        }
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let done = match args.first().map(String::as_str) {
+        Some("serve") => Some(server::serve(&args[1..])),
+        Some("key") => Some(server::key(&args[1..])),
+        _ => None,
+    };
+    if let Some(done) = done {
+        return done.unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
     }
     let app = App::new(AppSpec::<State> {
         min_size: Some((760.0, 420.0)),
@@ -842,13 +845,17 @@ fn main() {
     });
     let handle = app.handle();
     app.init(move || {
+        let last = Link::remembered();
+        let elsewhere = last.is_some();
+        let (address, key) = last.unwrap_or_default();
         let mut state = State {
             handle,
             project: None,
             close: None,
             lost: None,
-            address: TextEdit::new(if WEB { "" } else { "http://127.0.0.1:4242" }),
-            key: TextEdit::new(""),
+            elsewhere,
+            address: TextEdit::new(address),
+            key: TextEdit::new(key),
             copied: false,
             unfolded: HashSet::new(),
             resetting: None,
@@ -859,14 +866,8 @@ fn main() {
             form: None,
             menus: Default::default(),
         };
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(place) = rune::extra_args().first() {
             state.open(std::path::Path::new(place));
-        }
-        #[cfg(target_arch = "wasm32")]
-        if !link::kept().is_empty() {
-            state.key = TextEdit::new(link::kept());
-            state.connect_from_form();
         }
         state
     })

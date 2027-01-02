@@ -8,5 +8,5 @@ edition = "2024"
 
 # Rune is pre-release: both lines must keep the same rev.
 [workspace.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "1f4754c25ba25e19569f7c0a393c40ce1882b342", default-features = false }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "1f4754c25ba25e19569f7c0a393c40ce1882b342", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "1f4754c25ba25e19569f7c0a393c40ce1882b342" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "1f4754c25ba25e19569f7c0a393c40ce1882b342" }

@@ -19,30 +19,31 @@ cargo run -p athen-gui
 
 Choose a folder, or create one: it becomes the project, and its database is created in it. Then add agents and write to them. Click an agent to see its private session in the current channel; "Reset" clears it, so that it starts from its starting prompt again.
 
-Ready-made programs are in the [releases](https://github.com/spacebench/athen/releases): they only need one of the three agent programs. Pushing a tag such as `v0.1.0` builds and publishes one (`RELEASE.md` holds its notes). To build the program yourself, as `target/release/athen`, run `cargo build --release -p athen-gui`, after `./web.sh` if you want the web page in it.
+Ready-made programs are in the [releases](https://github.com/spacebench/athen/releases): they only need one of the three agent programs. Pushing a tag such as `v0.1.0` builds and publishes one (`RELEASE.md` holds its notes). To build the program yourself, as `target/release/athen`, run `cargo build --release -p athen-gui`.
 
 ## On a server
 
-On your computer, the program is enough: the server is inside it, and there is nothing to configure. On another machine, run the server alone:
+You do not need this on your computer: open a folder, and there is no server or key to think about. To keep a team running on another machine, such as a VPS, run Athen there without its window:
 
 ```bash
 athen serve path/to/a/project/folder
 ```
 
-The first time, it shows an API key. Open http://127.0.0.1:4242 in a browser and paste it once: the page is the same interface as the window, and the browser remembers the key until "Disconnect". Closing the page stops nothing.
+The first time, it shows an API key. In the Athen of your computer, choose "Connect to a server", and give the address and the key. They are remembered for the next time. Disconnecting, or closing the window, stops nothing on the server.
 
 - Lost the key? `athen key path/to/a/project/folder` makes a new one, and the old one stops working at once.
 - Started as a service, where nobody reads the screen, Athen asks you to make the key first with that command.
-- The server only listens to its own machine. To reach it from elsewhere, put [Tailscale](https://tailscale.com) before it (`tailscale serve 4242`), another HTTPS proxy that keeps the `Host` header, or an SSH tunnel (`ssh -N -L 4242:127.0.0.1:4242 you@your-server`).
+- The server only listens to its own machine, so the public IP of a VPS is not enough. Put [Tailscale](https://tailscale.com) before it (`tailscale serve 4242`, then use the `https://` address it gives), another HTTPS proxy, or an SSH tunnel (`ssh -N -L 4242:127.0.0.1:4242 you@your-server`, then use `http://127.0.0.1:4242`).
 
 ## Security
 
 - **The API key** has 256 random bits and is sent in the `Authorization` header. The project only keeps its hash. The window on your computer has its own key, made at each start, kept in memory, and never shown.
+- **The key of a server you connect to** is remembered on your computer, in a file that only your user can read: `~/.config/athen/server`, or `%APPDATA%\athen\server` on Windows. It is not encrypted. Delete the file to forget the server.
 - **Each turn of an agent has its own key**, which says who it is and in which channel, and ends with the turn.
-- **The server** refuses the requests of other web sites and answers one wrong key a second. The window refuses to send a key over a network without encryption. The page can only run its own code and talk to its own server.
+- **The server** refuses the requests of other web sites and answers one wrong key a second. The window refuses to send a key over a network without encryption.
 - **The files** in `.athen/` can only be read by your user of the computer, and are kept out of Git.
 
-What Athen does not protect: agents run as you. They have a shell, and can do what your user can on that machine. For real isolation, give Athen its own machine or its own user.
+What Athen does not protect: agents run as you. They have a shell, and can do what your user can on that machine, such as reading the remembered key of a server. For real isolation, give Athen its own machine or its own user.
 
 ## Channels opened by agents
 
@@ -72,14 +73,13 @@ Everything is kept in `.athen/` in the project folder.
 | --- | --- |
 | `api/src/lib.rs` | what the server and its clients say to each other: two calls, `look` and `act` |
 | `core/src/lib.rs` | `Athen`, the server: the actions, the dispatcher, a session's turn |
-| `core/src/server.rs` | its HTTP side: the API, the agents' tools, the web page |
+| `core/src/server.rs` | its HTTP side: the API, the agents' tools |
 | `core/src/store.rs` | `Store`, and SQLite: implement it for another database |
 | `core/src/harness.rs` | `Harness`, Claude Code, and the list of agent programs |
 | `core/src/acp.rs` | every program that speaks the Agent Client Protocol: one entry in the list each |
 | `core/src/mcp.rs` | the tools of the agents |
-| `gui/src/main.rs` | the window and the web page, made with [Rune](https://github.com/anomalyco/rune) |
-| `gui/src/link.rs` | their connection to the server |
+| `gui/src/main.rs` | the window, made with [Rune](https://github.com/anomalyco/rune) |
+| `gui/src/link.rs` | its connection to the server |
 | `gui/src/server.rs` | `athen serve`, and the server inside the window |
-| `web.sh` | makes the web page from the same code |
 
 Another interface only needs the API. `core/examples/two_agents.rs` shows the server without any client.
