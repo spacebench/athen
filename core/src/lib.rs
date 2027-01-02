@@ -203,7 +203,7 @@ impl Athen {
     fn post_from(&self, origin: &str, channel: &str, sender: &str, text: &str) -> Result<String> {
         let name = channel_name(channel).unwrap_or_default();
         if !self.channels()?.contains(&name) {
-            return Err(format!("there is no channel #{channel}: open it with open_channel").into());
+            return Err(format!("there is no channel #{}", channel.trim().trim_start_matches('#')).into());
         }
         self.send(&name, origin, sender, text)
     }
@@ -212,7 +212,7 @@ impl Athen {
     fn open_channel(&self, origin: &str, name: &str, sender: &str, text: &str) -> Result<String> {
         let taken = channel_name(name).filter(|n| self.channels().is_ok_and(|all| all.contains(n)));
         if let Some(name) = taken {
-            return Err(format!("#{name} already exists: write there with post, or choose another name").into());
+            return Err(format!("there is already a channel #{name}").into());
         }
         self.send(name, origin, sender, text)
     }
