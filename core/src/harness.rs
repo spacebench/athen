@@ -1,6 +1,6 @@
 //! The agent programs a session can run in. To add one, implement `Harness` and list it in
 //! `HARNESSES`.
-use crate::acp::Acp;
+use crate::acp::{Acp, Safe};
 use crate::keys::write_private;
 use crate::mcp::TOOLS;
 use crate::{Result, Session};
@@ -66,8 +66,9 @@ pub static HARNESSES: &[&dyn Harness] = &[
     &Acp {
         name: "antigravity",
         program: &["agy", "acp"],
-        mode: "auto",
-        compaction: Some("AGY_CLI_AUTO_COMPACT_OVERRIDE"),
+        safe: Safe::Mode("auto"),
+        login: &[],
+        compaction: Some(("AGY_CLI_AUTO_COMPACT_OVERRIDE", "TOKENS")),
         problem: Problem {
             title: Cow::Borrowed("Antigravity is not ready"),
             why: Cow::Borrowed("The \"agy\" command is missing, or it is not logged in."),
@@ -79,13 +80,43 @@ pub static HARNESSES: &[&dyn Harness] = &[
     &Acp {
         name: "vibe",
         program: &["vibe-acp"],
-        mode: "smart-approve",
+        safe: Safe::Mode("smart-approve"),
+        login: &[],
         compaction: None,
         problem: Problem {
             title: Cow::Borrowed("Mistral Vibe is not ready"),
             why: Cow::Borrowed("The \"vibe\" command is missing, or it is not logged in."),
             place: Cow::Borrowed("Once it is installed, run this in a terminal and log in:"),
             command: Cow::Borrowed("vibe"),
+            then: Cow::Borrowed("Then restart Athen."),
+        },
+    },
+    // Codex does not speak ACP itself: this is the adapter of the ACP project.
+    &Acp {
+        name: "codex",
+        program: &["codex-acp"],
+        safe: Safe::Mode("agent"), // "Auto review"
+        login: &[],
+        compaction: Some(("CODEX_CONFIG", r#"{"model_auto_compact_token_limit": TOKENS}"#)),
+        problem: Problem {
+            title: Cow::Borrowed("Codex is not ready"),
+            why: Cow::Borrowed("The \"codex-acp\" command is missing, or Codex is not logged in (\"codex login\")."),
+            place: Cow::Borrowed("It needs Node.js. To install it, run this in a terminal:"),
+            command: Cow::Borrowed("npm install -g @openai/codex @agentclientprotocol/codex-acp"),
+            then: Cow::Borrowed("Run \"codex login\", then restart Athen."),
+        },
+    },
+    &Acp {
+        name: "grok",
+        program: &["grok", "--no-auto-update", "agent", "stdio"],
+        safe: Safe::Meta(r#"{"autoMode": true, "yoloMode": false}"#),
+        login: &["cached_token", "xai.api_key"],
+        compaction: None, // only a percentage
+        problem: Problem {
+            title: Cow::Borrowed("Grok is not ready"),
+            why: Cow::Borrowed("The \"grok\" command is missing, or it is not logged in."),
+            place: Cow::Borrowed("Once it is installed, run this in a terminal:"),
+            command: Cow::Borrowed("grok login"),
             then: Cow::Borrowed("Then restart Athen."),
         },
     },

@@ -2,7 +2,7 @@
 
 A minimal multi-agent system: agents that tag each other on a message bus. There is no magic in it, only contexts: **an agent in a channel is a session, and a tag wakes it up.**
 
-- An **agent** is a name, a harness (Claude Code, Antigravity or Mistral Vibe), a model, an effort, a compaction and a starting prompt. One team can mix them.
+- An **agent** is a name, a harness (Claude Code, Antigravity, Mistral Vibe, Codex or Grok), a model, an effort, a compaction and a starting prompt. One team can mix them.
 - A **channel** is a name on a message. `general` is always there; a new subject is a new channel.
 - A **tag**, `@louis`, wakes Louis up in the channel of the message. He has a separate session in each channel, which begins with his starting prompt and only knows what happened there.
 - Sessions are **private**: the others only see what an agent posts.
@@ -11,7 +11,13 @@ A minimal multi-agent system: agents that tag each other on a message bus. There
 
 You need Rust and the [Claude Code](https://claude.com/claude-code) command line, logged in: `claude` must be in your `PATH` (on Windows, as `claude.exe`). Claude Desktop does not install it.
 
-Antigravity (`agy`) and Mistral Vibe (`vibe-acp`) are optional: they appear in the form a few seconds after the start, if they are installed and logged in. One of the three is enough.
+The others are optional: they appear in the form a few seconds after the start, if they are installed and logged in. One of them is enough.
+
+- **Antigravity** (`agy`) and **Mistral Vibe** (`vibe-acp`).
+- **Codex**, with the adapter of the ACP project: `npm install -g @openai/codex @agentclientprotocol/codex-acp`, then `codex login`.
+- **Grok** (`grok`), after `grok login`.
+
+Codex and Grok were written from their public code and were never tried with a real account: tell us if they work.
 
 ```bash
 cargo run -p athen-gui
@@ -23,7 +29,7 @@ Choose a folder, or create one: it becomes the project, and its database is crea
 - "Agents", at the bottom left, has the starting prompt and the settings of each agent.
 - When an agent fails, for example because its login or its credit has ended, it is written in red under the message that woke it up.
 
-Ready-made programs are in the [releases](https://github.com/spacebench/athen/releases): they only need one of the three agent programs. Pushing a tag such as `v0.1.0` builds and publishes one (`RELEASE.md` holds its notes). To build the program yourself, as `target/release/athen`, run `cargo build --release -p athen-gui`.
+Ready-made programs are in the [releases](https://github.com/spacebench/athen/releases): they only need one of the agent programs. Pushing a tag such as `v0.1.0` builds and publishes one (`RELEASE.md` holds its notes). To build the program yourself, as `target/release/athen`, run `cargo build --release -p athen-gui`.
 
 ## The server
 
@@ -62,7 +68,7 @@ A heartbeat is a message that is posted in a channel again and again, for exampl
 
 ## Compaction
 
-When a session becomes long, its program summarizes it to make room. By default (`auto`), the program decides when. For an agent of Claude Code or Antigravity, you can give a number of tokens instead, from 100000. Vibe only has `auto`: its models can have a size of their own, which Athen cannot change.
+When a session becomes long, its program summarizes it to make room. By default (`auto`), the program decides when. For an agent of Claude Code, Antigravity or Codex, you can give a number of tokens instead, from 100000. Vibe and Grok only have `auto`.
 
 ## How it works
 
@@ -80,7 +86,7 @@ A session does one turn at a time; different sessions work in parallel, even tho
 
 A command that an agent leaves in the background goes on after its turn, and stops when you close Athen. On Linux and Windows, this includes commands that were detached.
 
-All agents work in the project folder, each in the safe automatic mode of its program (`auto`, or `smart-approve` for Vibe): it runs what it judges safe. When Antigravity or Vibe asks for the rest, nobody is there to approve, so Athen says no, and the session shows it. Athen's own tools are always allowed. With Claude Code, two things are removed: your own MCP servers, and `SendMessage` and `ListAgents`, which reach your other sessions. What is private is not secret: an agent can read every session in the database.
+All agents work in the project folder, each in the safe automatic mode of its program (`auto`, `smart-approve` for Vibe, "Auto review" for Codex): it runs what it judges safe. When a program other than Claude Code asks for the rest, nobody is there to approve, so Athen says no, and the session shows it. Athen's own tools are always allowed. With Claude Code, two things are removed: your own MCP servers, and `SendMessage` and `ListAgents`, which reach your other sessions. What is private is not secret: an agent can read every session in the database.
 
 Everything is kept in `.athen/` in the project folder.
 

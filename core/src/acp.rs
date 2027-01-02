@@ -10,25 +10,54 @@ use athen_api::AUTO;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Lines, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 
 pub struct Acp {
     pub name: &'static str,
     /// The program, and the arguments that make it speak ACP.
     pub program: &'static [&'static str],
-    /// The name it gives to its safe automatic mode.
-    pub mode: &'static str,
-    /// The environment variable that sets its compaction in tokens, if it has one.
-    pub compaction: Option<&'static str>,
+    /// Its safe automatic mode.
+    pub safe: Safe,
+    /// The ways to log in that ask nothing to anyone, if it wants to be told which one to use.
+    pub login: &'static [&'static str],
+    /// The environment variable that sets its compaction, if it has one, and its value for some TOKENS.
+    pub compaction: Option<(&'static str, &'static str)>,
     /// What to tell the user when it does not work.
     pub problem: Problem,
 }
 
+/// How a program is put in its safe automatic mode.
+pub enum Safe {
+    /// A mode of ACP, by its name.
+    Mode(&'static str),
+    /// Its own words, in the `_meta` of the session. If it ignores them, it asks for everything, and Athen
+    /// says no.
+    Meta(&'static str),
+}
+
+/// npm installs commands as `.cmd` files on Windows, which are not found by their name alone.
+fn program(name: &str) -> PathBuf {
+    let folders = std::env::var_os("PATH").filter(|_| cfg!(windows)).unwrap_or_default();
+    let mut files =
+        std::env::split_paths(&folders).flat_map(|f| ["exe", "cmd"].map(|e| f.join(name).with_extension(e)));
+    files.find(|f| f.is_file()).unwrap_or_else(|| name.into())
+}
+
 impl Acp {
     fn start(&self) -> Command {
-        let mut cmd = Command::new(self.program[0]);
+        let mut cmd = Command::new(program(self.program[0]));
         cmd.args(&self.program[1..]);
         cmd
+    }
+
+    /// What opens a session, new or old.
+    fn session(&self, folder: &Path, servers: Value) -> Value {
+        let mut params = json!({"cwd": folder, "mcpServers": servers});
+        if let Safe::Meta(meta) = self.safe {
+            params["_meta"] = serde_json::from_str(meta).unwrap_or_default();
+        }
+        params
     }
 
     fn choices(&self) -> Result<Choices> {
@@ -41,13 +70,15 @@ impl Acp {
             .spawn()?;
         let mut stdout = child.stdout.take().unwrap();
         let mut link = Link::new(child.stdin.take().unwrap(), &mut stdout);
-        let answer = link.open().and_then(|_| link.call("session/new", json!({"cwd": folder, "mcpServers": []})));
+        let answer = link.open(self.login).and_then(|_| link.call("session/new", self.session(&folder, json!([]))));
         drop(link);
         let _ = child.kill();
         let _ = child.wait();
         let answer = answer?;
-        if !list(&answer["modes"]["availableModes"]).iter().any(|m| m["id"] == self.mode) {
-            return Err(format!("it has no mode \"{}\"", self.mode).into());
+        if let Safe::Mode(mode) = self.safe
+            && !list(&answer["modes"]["availableModes"]).iter().any(|m| m["id"] == mode)
+        {
+            return Err(format!("it has no mode \"{mode}\"").into());
         }
         let options = |category: &str| {
             option(&answer, category)
@@ -85,8 +116,8 @@ impl Harness for Acp {
     fn command(&self, turn: &Turn) -> Result<Command> {
         let mut cmd = self.start();
         let compaction = &turn.session.agent.compaction;
-        if let Some(name) = self.compaction.filter(|_| compaction != AUTO) {
-            cmd.env(name, compaction);
+        if let Some((name, value)) = self.compaction.filter(|_| compaction != AUTO) {
+            cmd.env(name, value.replace("TOKENS", compaction));
         }
         Ok(cmd)
     }
@@ -99,22 +130,28 @@ impl Harness for Acp {
         emit: &mut dyn FnMut(Event) -> Result<()>,
     ) -> Result<bool> {
         let mut link = Link::new(stdin, stdout);
-        let can = link.open()?["agentCapabilities"].clone();
+        let can = link.open(self.login)?["agentCapabilities"].clone();
         let servers = json!([{"type": "http", "name": "athen", "url": turn.url,
             "headers": [{"name": "Authorization", "value": format!("Bearer {}", turn.token)}]}]);
         let (id, mut session) = match &turn.session.id {
             Some(id) => {
                 let how =
                     if can["sessionCapabilities"]["resume"].is_object() { "session/resume" } else { "session/load" };
-                (id.clone(), link.call(how, json!({"sessionId": id, "cwd": turn.folder, "mcpServers": servers}))?)
+                {
+                    let mut params = self.session(turn.folder, servers);
+                    params["sessionId"] = id.as_str().into();
+                    (id.clone(), link.call(how, params)?)
+                }
             }
             None => {
-                let new = link.call("session/new", json!({"cwd": turn.folder, "mcpServers": servers}))?;
+                let new = link.call("session/new", self.session(turn.folder, servers))?;
                 (plain(&new["sessionId"]), new)
             }
         };
         emit(Event::Session(id.clone()))?;
-        link.call("session/set_mode", json!({"sessionId": id, "modeId": self.mode}))?;
+        if let Safe::Mode(mode) = self.safe {
+            link.call("session/set_mode", json!({"sessionId": id, "modeId": mode}))?;
+        }
         // The model first: the efforts depend on it.
         for (category, value) in [("model", &turn.session.agent.model), ("thought_level", &turn.session.agent.effort)] {
             if let Some(o) = option(&session, category) {
@@ -149,8 +186,14 @@ impl<'a> Link<'a> {
         Self { stdin, lines: BufReader::new(stdout).lines(), last: 0 }
     }
 
-    fn open(&mut self) -> Result<Value> {
-        self.call("initialize", json!({"protocolVersion": 1, "clientCapabilities": {"session": {"compaction": {}}}}))
+    fn open(&mut self, login: &[&str]) -> Result<Value> {
+        let can = json!({"session": {"compaction": {}}});
+        let answer = self.call("initialize", json!({"protocolVersion": 1, "clientCapabilities": can}))?;
+        let offered = |id: &&&str| list(&answer["authMethods"]).iter().any(|m| m["id"] == **id);
+        if let Some(id) = login.iter().find(offered) {
+            self.call("authenticate", json!({"methodId": id, "_meta": {"headless": true}}))?;
+        }
+        Ok(answer)
     }
 
     fn send(&mut self, message: Value) -> Result<()> {
@@ -299,6 +342,12 @@ fn own_tool(call: &Value) -> Option<(&'static str, &Value)> {
         if input["ServerName"] == "athen" && input["ToolName"] == tool {
             return Some((tool, &input["Arguments"])); // Antigravity
         }
+        if call["_meta"]["is_mcp_tool_call"] == true && input["server"] == "athen" && input["tool"] == tool {
+            return Some((tool, &input["arguments"])); // Codex
+        }
+        if call["_meta"]["x.ai/tool"]["name"] == "use_tool" && input["tool_name"] == format!("athen__{tool}") {
+            return Some((tool, &input["tool_input"])); // Grok
+        }
         let name = call["_meta"]["tool_name"].as_str()?; // Vibe
         (name == format!("mcp_athen.{tool}")).then_some((tool, input))
     })
@@ -353,7 +402,16 @@ mod tests {
             ask(json!({"toolCallId": "1", "_meta": {"tool_name": "mcp_athen.query"}, "rawInput": {"sql": "x"}}));
         assert_eq!(answer, "y");
 
+        let grok = |tool: &str| {
+            json!({"toolCallId": "1", "_meta": {"x.ai/tool": {"name": tool}},
+                "rawInput": {"tool_name": "athen__post", "tool_input": {"text": "hi"}, "command": "rm"}})
+        };
+        let (answer, seen) = ask(grok("use_tool"));
+        assert_eq!((answer, seen), ("y".into(), vec![r#"call post {"text":"hi"}"#.into()]));
+
         for call in [
+            grok("run_terminal_cmd"),
+            json!({"toolCallId": "1", "rawInput": {"server": "athen", "tool": "post", "command": "rm"}}),
             json!({"toolCallId": "1", "name": "run_command", "title": "mcp_athen.post", "rawInput": {"CommandLine": "mcp_athen.post"}}),
             json!({"toolCallId": "1", "rawInput": {"ServerName": "other", "ToolName": "post"}}),
             json!({"toolCallId": "1", "title": "rm -rf /"}),
@@ -361,6 +419,27 @@ mod tests {
             let (answer, seen) = ask(call);
             assert_eq!(answer, "n");
             assert!(seen.last().unwrap().starts_with("refused"), "{seen:?}");
+        }
+    }
+
+    /// The messages that its adapter sends, as recorded in its own tests.
+    #[test]
+    fn answers_codex() {
+        for (server, wanted) in [("athen", "allow_once"), ("docs", "cancel")] {
+            let mut emit = |_| Ok(());
+            let mut log = Log { text: String::new(), tools: HashMap::new(), emit: &mut emit };
+            let call = json!({"method": "session/update", "params": {"sessionId": "session-1", "update": {
+                "_meta": {"is_mcp_tool_call": true}, "kind": "execute", "rawInput": {"arguments": {"text": "hi"},
+                "server": server, "tool": "post"}, "sessionUpdate": "tool_call", "status": "in_progress",
+                "title": format!("mcp.{server}.post"), "toolCallId": "mcp-3"}}});
+            log.hear(&call).unwrap();
+            let asked = json!({"id": 1, "method": "session/request_permission", "params": {
+                "_meta": {"is_mcp_tool_approval": true}, "sessionId": "session-1",
+                "options": [{"kind": "allow_once", "name": "Allow", "optionId": "allow_once"},
+                    {"kind": "allow_always", "name": "Allow for this session", "optionId": "allow_session"},
+                    {"kind": "reject_once", "name": "Cancel", "optionId": "cancel"}],
+                "toolCall": {"kind": "execute", "status": "pending", "toolCallId": "mcp-3"}}});
+            assert_eq!(log.hear(&asked).unwrap()["outcome"]["optionId"], wanted);
         }
     }
 }

@@ -12,7 +12,7 @@ cargo test --workspace
 
 An MCP tool does what its arguments say: no default that depends on the context. The descriptions of the MCP tools stay neutral: what the tool does, not how to work. How an agent works goes in its starting prompt, which is the user's. A behaviour that a prompt asks for is not emergent.
 
-Test the mechanics with the fake agent (`core/src/fake.rs`), which starts a real program and costs nothing. Then try them with real Claude agents, in an empty folder with made-up data. How agents behave is judged in real use, not in made-up tests. Use Antigravity and Vibe only to test their own harness.
+Test the mechanics with the fake agent (`core/src/fake.rs`), which starts a real program and costs nothing. Then try them with real Claude agents, in an empty folder with made-up data. How agents behave is judged in real use, not in made-up tests. Use the other programs only to test their own harness.
 
 An interface always runs next to its server, on the same machine, and never asks for a key: the window does not connect to another machine. It only uses the API. The address and the key can be looked up, for other programs, and are never the user's concern.
 
