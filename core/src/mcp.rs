@@ -50,23 +50,19 @@ fn answer(call: &Value, slug: &str, channel: &str, athen: &Athen) -> Option<Valu
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": [
-            tool("post", "Post a message in the current channel, or in another one with `channel`. The user and \
-                  the other agents only see what you post. @slug wakes that agent up: use it only when you need \
-                  something from it, and stop when the request is done.", &["text"], &["channel"]),
-            tool("open_channel", "Open a new channel, with its first message.", &["name", "text"], &[]),
+            tool("post", "Post a message in a channel. The user and the other agents only see what you post. \
+                  @slug wakes that agent up: use it only when you need something from it, and stop when the \
+                  request is done.", &["channel", "text"]),
+            tool("open_channel", "Open a new channel, with its first message.", &["name", "text"]),
             tool("query", &format!("Read anything with a SQL query (read-only). The database:\n\n{}",
-                  athen.store.schema()), &["sql"], &[]),
+                  athen.store.schema()), &["sql"]),
         ]}),
         "tools/call" => {
             let arg = |name: &str| {
                 params["arguments"][name].as_str().ok_or_else(|| format!("missing argument: {name}").into())
             };
             let result: Result<String> = match params["name"].as_str()? {
-                "post" => {
-                    let to =
-                        params["arguments"]["channel"].as_str().filter(|c| !c.trim().is_empty()).unwrap_or(channel);
-                    arg("text").and_then(|text| athen.post_from(channel, to, slug, text))
-                }
+                "post" => arg("channel").and_then(|to| athen.post_from(channel, to, slug, arg("text")?)),
                 "open_channel" => arg("name").and_then(|name| athen.open_channel(channel, name, slug, arg("text")?)),
                 "query" => arg("sql").and_then(|sql| athen.store.query(sql)),
                 _ => return None,
@@ -79,9 +75,8 @@ fn answer(call: &Value, slug: &str, channel: &str, athen: &Athen) -> Option<Valu
     })
 }
 
-fn tool(name: &str, description: &str, required: &[&str], optional: &[&str]) -> Value {
-    let args: serde_json::Map<_, _> =
-        required.iter().chain(optional).map(|a| (a.to_string(), json!({"type": "string"}))).collect();
+fn tool(name: &str, description: &str, args: &[&str]) -> Value {
+    let properties: serde_json::Map<_, _> = args.iter().map(|a| (a.to_string(), json!({"type": "string"}))).collect();
     json!({"name": name, "description": description, "inputSchema": {
-        "type": "object", "properties": args, "required": required}})
+        "type": "object", "properties": properties, "required": args}})
 }
