@@ -15,3 +15,8 @@ Antigravity and Mistral Vibe agents work too, if `agy` or `vibe-acp` is installe
 
 The agents run real sessions, in the safe automatic mode of each program, in the folder you
 chose: they use your account and can change files. If an agent does not answer, click it: errors are in its session.
+
+New since 0.1.0: channels, with a separate session for each agent in each one; Antigravity and
+Mistral Vibe agents; text that can be selected and copied; clear help when the
+`claude` command is missing. A project made with 0.1.0 is converted when it is opened, and 0.1.0
+can no longer open it.

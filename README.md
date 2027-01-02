@@ -27,7 +27,7 @@ add agents and write to them. Click an agent to see its private session in the c
 "Reset" clears it, so that it starts from its starting prompt again.
 
 Ready-made programs are in the [releases](https://github.com/spacebench/athen/releases): they
-only need Claude Code. Pushing a tag such as `v0.1.0` builds and publishes one (`RELEASE.md`
+only need one of the three agent programs. Pushing a tag such as `v0.1.0` builds and publishes one (`RELEASE.md`
 holds its notes). To build the program yourself, as `target/release/athen`:
 
 ```bash
