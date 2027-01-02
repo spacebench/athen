@@ -3,7 +3,6 @@ use crate::State;
 use crate::link::Link;
 use athen_core::{Athen, PageFile};
 use rune::{FileDialogOptions, Tx};
-use std::io::IsTerminal;
 use std::path::Path;
 
 /// The web page, made by `web.sh`.
@@ -16,13 +15,6 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     let folder = args.first().ok_or(usage)?;
     let port = args.get(1).map_or(Ok(PORT), |p| p.parse()).map_err(|_| usage)?;
     let athen = Athen::open(Path::new(folder), port, PAGE).map_err(|e| e.to_string())?;
-    if !athen.has_password() {
-        // Shown to someone who is there to read it, never written in the logs of a service.
-        if !std::io::stdout().is_terminal() {
-            return Err(format!("this project has no password yet: make one with \"athen password {folder}\""));
-        }
-        password(&args[..1])?;
-    }
     athen.check_programs();
     println!("Athen is running at {}", athen.address());
     if PAGE.is_empty() {
@@ -31,16 +23,6 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     loop {
         std::thread::park();
     }
-}
-
-/// `athen password folder`: a new password for the server of this project. It works at once, and the old
-/// one no longer does. It is shown here only, never in what the server writes.
-pub fn password(args: &[String]) -> Result<(), String> {
-    let folder = args.first().ok_or("usage: athen password folder")?;
-    eprintln!("The password of this project, to type once in your browser:");
-    println!("{}", Athen::new_password(Path::new(folder)).map_err(|e| e.to_string())?);
-    eprintln!("Athen cannot show it again. If you lose it, \"athen password {folder}\" makes a new one.");
-    Ok(())
 }
 
 pub fn choose_folder(_: &mut State, tx: &mut Tx) {
@@ -57,7 +39,7 @@ impl State {
         match Athen::open(folder, 0, PAGE) {
             Ok(athen) => {
                 athen.check_programs();
-                self.connect(Link::new(athen.address(), athen.window_key()).expect("the server is here"));
+                self.connect(Link::new(athen.address()));
                 self.close = Some(Box::new(move || athen.close()));
             }
             Err(e) => self.notice = format!("Cannot open {}: {e}", folder.display()),

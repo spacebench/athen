@@ -16,7 +16,7 @@ Try things with real Claude agents, in an empty folder with made-up data. Use An
 
 The window is also the web page: `gui` must compile for both. Check the web with `cargo check -p athen-gui --target wasm32-unknown-unknown`. A client only uses the API, never `core`.
 
-Security is a priority: read the "Security" part of the README before changing `keys.rs`, `server.rs` or `link.rs`, keep the tests that attack them, and never write a key in a log, an error or the database. Run `cargo audit` when dependencies change.
+Athen has no login, on purpose: access is the business of what is put before the server (Tailscale, SSH). Do not add one unless the user asks. The server only listens to its own machine.
 
 Never cut lines inside a Markdown paragraph. `RELEASE.md` is the text of the release page, which shows every line break.
 

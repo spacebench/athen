@@ -9,33 +9,19 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 #[derive(Clone)]
 pub struct Link {
     address: String,
-    password: String,
 }
 
 impl Link {
     /// To the server at this address; in a browser, it is empty: the server is the one that gave the page.
-    pub fn new(address: &str, password: &str) -> Result<Self, String> {
+    pub fn new(address: &str) -> Self {
         let address = address.trim().trim_end_matches('/');
         let http = if address.is_empty() || address.contains("://") { "" } else { "http://" };
-        let link = Self { address: format!("{http}{address}"), password: password.trim().into() };
-        platform::check(&link.address)?;
-        Ok(link)
-    }
-
-    /// Once it works, a browser keeps the password, so that it is asked once; the window does not.
-    pub fn keep(&self) {
-        #[cfg(target_arch = "wasm32")]
-        platform::keep(&self.password);
-    }
-
-    pub fn forget(&self) {
-        #[cfg(target_arch = "wasm32")]
-        platform::forget();
+        Self { address: format!("{http}{address}") }
     }
 
     async fn call<Q: Serialize, A: DeserializeOwned>(&self, path: &str, question: &Q) -> Result<A, String> {
         let question = serde_json::to_string(question).map_err(|e| e.to_string())?;
-        let answer = platform::post(&format!("{}/api/{path}", self.address), &self.password, question).await?;
+        let answer = platform::post(&format!("{}/api/{path}", self.address), question).await?;
         serde_json::from_str(&answer).map_err(|_| "this server and this window are not the same version".into())
     }
 
@@ -88,9 +74,6 @@ impl Link {
     }
 }
 
-pub const REFUSED: &str = "wrong password";
-const TOO_MANY: &str = "too many wrong passwords at once, try again";
-
 #[cfg(not(target_arch = "wasm32"))]
 mod platform {
     use std::future::Future;
@@ -105,37 +88,20 @@ mod platform {
         });
     }
 
-    /// The password must not cross a network in clear.
-    pub fn check(address: &str) -> Result<(), String> {
-        let uri: ureq::http::Uri = address.parse().map_err(|_| "this is not an address")?;
-        let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
-        let here = host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-        match uri.scheme_str() {
-            Some("https") => Ok(()),
-            Some("http") if here => Ok(()),
-            Some("http") => Err("the password would cross the network in clear: use https, or SSH".into()),
-            _ => Err("this is not an address".into()),
-        }
-    }
-
     pub async fn wait(ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
 
-    pub async fn post(url: &str, password: &str, body: String) -> Result<String, String> {
+    pub async fn post(url: &str, body: String) -> Result<String, String> {
         let request = ureq::post(url)
             .config()
             .http_status_as_error(false)
-            .max_redirects(0) // the password is for this server only
             .timeout_global(Some(Duration::from_secs(60)))
             .build()
-            .header("Authorization", format!("Bearer {password}"))
             .content_type("application/json");
         let mut answer = request.send(body).map_err(|e| e.to_string())?;
         match answer.status().as_u16() {
             200 => answer.body_mut().with_config().limit(1 << 30).read_to_string().map_err(|e| e.to_string()),
-            401 => Err(super::REFUSED.into()),
-            429 => Err(super::TOO_MANY.into()),
             code => Err(format!("the server answers {code}")),
         }
     }
@@ -147,75 +113,34 @@ mod platform {
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen(inline_js = r#"
-        export async function post(url, password, body) {
-            const headers = { "Authorization": "Bearer " + password, "Content-Type": "application/json" };
-            const answer = await fetch(url.replace(/^\//, ""), { method: "POST", headers, body, redirect: "error", credentials: "omit" });
+        export async function post(url, body) {
+            const headers = { "Content-Type": "application/json" };
+            const answer = await fetch(url.replace(/^\//, ""), { method: "POST", headers, body });
             if (!answer.ok) throw answer.status;
             return await answer.text();
         }
         export const wait = (ms) => new Promise((done) => setTimeout(done, ms));
-        export const kept = () => localStorage.getItem("athen") ?? "";
-        export const keep = (password) => localStorage.setItem("athen", password);
-        export const forget = () => localStorage.removeItem("athen");
     "#)]
     extern "C" {
         #[wasm_bindgen(catch, js_name = post)]
-        async fn js_post(url: &str, password: &str, body: &str) -> Result<JsValue, JsValue>;
+        async fn js_post(url: &str, body: &str) -> Result<JsValue, JsValue>;
         #[wasm_bindgen(js_name = wait)]
         async fn js_wait(ms: f64) -> JsValue;
-        pub fn kept() -> String;
-        pub fn keep(password: &str);
-        pub fn forget();
     }
 
     pub fn spawn(task: impl Future<Output = ()> + 'static) {
         wasm_bindgen_futures::spawn_local(task);
     }
 
-    pub fn check(_: &str) -> Result<(), String> {
-        Ok(())
-    }
-
     pub async fn wait(ms: u64) {
         js_wait(ms as f64).await;
     }
 
-    pub async fn post(url: &str, password: &str, body: String) -> Result<String, String> {
-        match js_post(url, password, &body).await {
+    pub async fn post(url: &str, body: String) -> Result<String, String> {
+        match js_post(url, &body).await {
             Ok(text) => Ok(text.as_string().unwrap_or_default()),
-            Err(e) if e.as_f64() == Some(401.0) => Err(super::REFUSED.into()),
-            Err(e) if e.as_f64() == Some(429.0) => Err(super::TOO_MANY.into()),
             Err(e) if e.as_f64().is_some() => Err(format!("the server answers {}", e.as_f64().unwrap())),
             Err(_) => Err("the server does not answer".into()),
-        }
-    }
-}
-
-/// The password that the browser kept.
-#[cfg(target_arch = "wasm32")]
-pub use platform::kept;
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::Link;
-
-    #[test]
-    fn the_password_never_crosses_a_network_in_clear() {
-        for good in
-            ["http://127.0.0.1:4242/", "127.0.0.1:4242", "localhost:1", "http://[::1]:4242", "https://a.example"]
-        {
-            assert!(Link::new(good, "x").is_ok(), "{good}");
-        }
-        for bad in [
-            "http://a.example",
-            "a.example",
-            "http://10.0.0.1",
-            "http://127.0.0.1@a.example",
-            "http://localhost.a.example",
-            "ftp://127.0.0.1",
-            "",
-        ] {
-            assert!(Link::new(bad, "x").is_err(), "{bad}");
         }
     }
 }

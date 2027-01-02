@@ -5,7 +5,7 @@
 //!
 //! - `athen` asks for a project folder, or for a server to connect to;
 //! - `athen folder` opens that one: the server is then in this program, and ends with it;
-//! - `athen serve folder [port]` is only the server, and `athen password folder` makes its password.
+//! - `athen serve folder [port]` is only the server.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod link;
@@ -70,8 +70,8 @@ struct State {
     /// Why the server does not answer any more.
     lost: Option<String>,
     /// The server to connect to.
+    #[cfg(not(target_arch = "wasm32"))]
     address: TextEdit,
-    password: TextEdit,
     /// Its command was just copied.
     copied: bool,
     /// The long tool entries shown in full.
@@ -129,31 +129,11 @@ impl State {
         self.notice = "Connecting...".into();
     }
 
-    fn connect_from_form(&mut self) {
-        match Link::new(&self.address.text, &self.password.text) {
-            Ok(link) => self.connect(link),
-            Err(e) => self.notice = format!("Cannot connect: {e}."),
-        }
-    }
-
-    /// Leave the server, and forget its password.
-    fn disconnect(&mut self) {
-        if let Some(project) = self.project.take() {
-            project.link.forget();
-            project.turn.fetch_add(1, SeqCst);
-        }
-        self.lost = None;
-        self.form = None;
-        self.notice.clear();
-    }
-
     /// The server said something: all there is, or only what is new.
     fn show(&mut self, channel: String, agent: Option<String>, mut view: View, whole: bool) {
         let Some(project) = &mut self.project else { return };
         if self.lost.take().is_some() || project.shown.is_none() {
             self.notice.clear();
-            self.password = TextEdit::new(""); // it is no longer needed here
-            project.link.keep();
         }
         if let (false, Some(had)) = (whole, project.shown.take()) {
             view.messages.splice(0..0, had.view.messages);
@@ -164,9 +144,8 @@ impl State {
 
     /// The server did not answer. Says if there is something to show.
     fn lose(&mut self, why: String) -> bool {
-        if why == link::REFUSED {
-            self.disconnect(); // or changed since: asking again and again would not help
-            self.notice = "Cannot connect: wrong password.".into();
+        if WEB && self.shown().is_none() {
+            self.notice = format!("Cannot connect, trying again: {why}.");
             return true;
         }
         if let Some(project) = self.project.take_if(|p| p.shown.is_none()) {
@@ -351,31 +330,23 @@ fn start(s: &State, k: &Kit) -> El {
                 .build(k)
                 .key("open"),
         )
-        .child(note("Or connect to a server:").mt(24.0));
-    screen
-        .children((!WEB).then(|| {
+        .child(note("Or connect to a server:").mt(24.0))
+        .child(
             TextInput::new(&s.address)
-                .label("Address")
-                .placeholder("Address")
+                .label("Address of a server")
                 .width(Some(320.0))
                 .on_edit(|s: &mut State| &mut s.address)
-                .on_submit(|s: &mut State, _: &mut Tx| s.connect_from_form())
+                .on_submit(|s: &mut State, _: &mut Tx| s.connect(Link::new(&s.address.text)))
                 .build(k)
-                .key("address")
-        }))
-        .child(
-            TextInput::new(&s.password)
-                .label("Password")
-                .placeholder("Password, from \"athen password\"")
-                .secure()
-                .width(Some(320.0))
-                .on_edit(|s: &mut State| &mut s.password)
-                .on_submit(|s: &mut State, _: &mut Tx| s.connect_from_form())
-                .build(k)
-                .key("password"),
+                .key("address"),
         )
-        .child(Button::new("Connect").on_press(|s: &mut State| s.connect_from_form()).build(k).key("connect"))
-        .child(note(&s.notice).max_w(600.0).wrap())
+        .child(
+            Button::new("Connect")
+                .on_press(|s: &mut State| s.connect(Link::new(&s.address.text)))
+                .build(k)
+                .key("connect"),
+        );
+    screen.child(note(&s.notice).max_w(600.0).wrap())
 }
 
 /// What prevents the agents from running, with the command to paste.
@@ -482,21 +453,7 @@ fn sidebar(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
         .padding(12.0)
         .gap(10.0)
         .fill(k.c.layer_01)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .child(
-                    text(snap.project.clone()).font(k.ty.body_medium).color(k.c.text_base).px(8.0).grow(1.0).truncate(),
-                )
-                .children(s.close.is_none().then(|| {
-                    Button::new("Disconnect")
-                        .variant(ButtonVariant::GhostMuted)
-                        .on_press(|s: &mut State| s.disconnect())
-                        .build(k)
-                        .key("disconnect")
-                })),
-        )
+        .child(text(snap.project.clone()).font(k.ty.body_medium).color(k.c.text_base).px(8.0).truncate())
         .child(title("Agents"))
         .child(agents)
         .child(
@@ -823,13 +780,8 @@ fn main() {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let args: Vec<_> = std::env::args().skip(1).collect();
-        let done = match args.first().map(String::as_str) {
-            Some("serve") => Some(server::serve(&args[1..])),
-            Some("password") => Some(server::password(&args[1..])),
-            _ => None,
-        };
-        if let Some(done) = done {
-            return done.unwrap_or_else(|e| {
+        if args.first().is_some_and(|a| a == "serve") {
+            return server::serve(&args[1..]).unwrap_or_else(|e| {
                 eprintln!("{e}");
                 std::process::exit(1);
             });
@@ -847,8 +799,8 @@ fn main() {
             project: None,
             close: None,
             lost: None,
-            address: TextEdit::new(if WEB { "" } else { "http://127.0.0.1:4242" }),
-            password: TextEdit::new(""),
+            #[cfg(not(target_arch = "wasm32"))]
+            address: TextEdit::new("http://127.0.0.1:4242"),
             copied: false,
             unfolded: HashSet::new(),
             resetting: None,
@@ -864,10 +816,7 @@ fn main() {
             state.open(std::path::Path::new(place));
         }
         #[cfg(target_arch = "wasm32")]
-        if !link::kept().is_empty() {
-            state.password = TextEdit::new(link::kept());
-            state.connect_from_form();
-        }
+        state.connect(Link::new(""));
         state
     })
     .on_popup_menu(|s, menu, _| s.menu = Some(menu))
