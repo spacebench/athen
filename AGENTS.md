@@ -14,6 +14,8 @@ An MCP tool does what its arguments say: no default that depends on the context.
 
 Try things with real Claude agents, in an empty folder with made-up data. Use Antigravity and Vibe only to test their own harness.
 
+The window is also the web page: `gui` must compile for both. Check the web with `cargo check -p athen-gui --target wasm32-unknown-unknown`. A client only uses the API, never `core`.
+
 Never cut lines inside a Markdown paragraph. `RELEASE.md` is the text of the release page, which shows every line break.
 
 A release is a pushed tag (`v0.2.0`), made only when the user asks: update `version` in `Cargo.toml` and `RELEASE.md` first.

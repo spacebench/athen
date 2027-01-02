@@ -2,7 +2,9 @@
 //! `HARNESSES`.
 use crate::acp::Acp;
 use crate::{Result, Session};
+pub use athen_api::{Choice, Choices, Problem};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{ChildStdin, ChildStdout, Command};
@@ -41,29 +43,6 @@ pub struct Turn<'a> {
     pub token: &'a str,
 }
 
-/// The models and the efforts an agent can have.
-#[derive(Clone, Debug)]
-pub struct Choices {
-    pub models: Vec<Choice>,
-    pub efforts: Vec<Choice>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Choice {
-    pub value: String,
-    pub label: String,
-}
-
-/// Why a harness cannot work on this computer, and the command that repairs it.
-#[derive(Clone, Debug)]
-pub struct Problem {
-    pub title: &'static str,
-    pub why: &'static str,
-    pub place: &'static str,
-    pub command: &'static str,
-    pub then: &'static str,
-}
-
 pub enum Event {
     /// The session's id, to resume it next time.
     Session(String),
@@ -82,11 +61,11 @@ pub static HARNESSES: &[&dyn Harness] = &[
         program: &["agy", "acp"],
         mode: "auto",
         problem: Problem {
-            title: "Antigravity is not ready",
-            why: "The \"agy\" command is missing, or it is not logged in.",
-            place: "Once it is installed, run this in a terminal and log in:",
-            command: "agy",
-            then: "Then restart Athen.",
+            title: Cow::Borrowed("Antigravity is not ready"),
+            why: Cow::Borrowed("The \"agy\" command is missing, or it is not logged in."),
+            place: Cow::Borrowed("Once it is installed, run this in a terminal and log in:"),
+            command: Cow::Borrowed("agy"),
+            then: Cow::Borrowed("Then restart Athen."),
         },
     },
     &Acp {
@@ -94,11 +73,11 @@ pub static HARNESSES: &[&dyn Harness] = &[
         program: &["vibe-acp"],
         mode: "smart-approve",
         problem: Problem {
-            title: "Mistral Vibe is not ready",
-            why: "The \"vibe\" command is missing, or it is not logged in.",
-            place: "Once it is installed, run this in a terminal and log in:",
-            command: "vibe",
-            then: "Then restart Athen.",
+            title: Cow::Borrowed("Mistral Vibe is not ready"),
+            why: Cow::Borrowed("The \"vibe\" command is missing, or it is not logged in."),
+            place: Cow::Borrowed("Once it is installed, run this in a terminal and log in:"),
+            command: Cow::Borrowed("vibe"),
+            then: Cow::Borrowed("Then restart Athen."),
         },
     },
 ];
@@ -126,16 +105,22 @@ impl Harness for Claude {
     fn check(&self) -> std::result::Result<Choices, Problem> {
         let Ok(out) = hidden(Command::new("claude").args(["auth", "status"])).output() else {
             return Err(Problem {
-                title: "The \"claude\" command is missing",
-                why: "Your agents run with the command line version of Claude Code. Claude Desktop is a \
+                title: Cow::Borrowed("The \"claude\" command is missing"),
+                why: Cow::Borrowed(
+                    "Your agents run with the command line version of Claude Code. Claude Desktop is a \
                       separate program and does not install it.",
-                place: if cfg!(windows) { "Paste this in PowerShell:" } else { "Paste this in a terminal:" },
-                command: if cfg!(windows) {
+                ),
+                place: Cow::Borrowed(if cfg!(windows) {
+                    "Paste this in PowerShell:"
+                } else {
+                    "Paste this in a terminal:"
+                }),
+                command: Cow::Borrowed(if cfg!(windows) {
                     "irm https://claude.ai/install.ps1 | iex"
                 } else {
                     "curl -fsSL https://claude.ai/install.sh | bash"
-                },
-                then: "Open a new terminal, run \"claude\" once to log in, then restart Athen.",
+                }),
+                then: Cow::Borrowed("Open a new terminal, run \"claude\" once to log in, then restart Athen."),
             });
         };
         let status: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
@@ -150,20 +135,24 @@ impl Harness for Claude {
                 })
             }
             Some(false) => Err(Problem {
-                title: "Claude Code is not logged in",
-                why: "The \"claude\" command is installed, but it has no account to work with. It has its own \
+                title: Cow::Borrowed("Claude Code is not logged in"),
+                why: Cow::Borrowed(
+                    "The \"claude\" command is installed, but it has no account to work with. It has its own \
                       login, separate from Claude Desktop.",
-                place: "Run this in a terminal, and log in:",
-                command: "claude",
-                then: "Then restart Athen.",
+                ),
+                place: Cow::Borrowed("Run this in a terminal, and log in:"),
+                command: Cow::Borrowed("claude"),
+                then: Cow::Borrowed("Then restart Athen."),
             }),
             None => Err(Problem {
-                title: "Claude Code needs an update",
-                why: "The \"claude\" command is installed, but it did not answer as expected. It is probably \
+                title: Cow::Borrowed("Claude Code needs an update"),
+                why: Cow::Borrowed(
+                    "The \"claude\" command is installed, but it did not answer as expected. It is probably \
                       too old.",
-                place: "Run this in a terminal:",
-                command: "claude update",
-                then: "Then restart Athen.",
+                ),
+                place: Cow::Borrowed("Run this in a terminal:"),
+                command: Cow::Borrowed("claude update"),
+                then: Cow::Borrowed("Then restart Athen."),
             }),
         }
     }

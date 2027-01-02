@@ -19,11 +19,23 @@ cargo run -p athen-gui
 
 Choose a folder, or create one: it becomes the project, and its database is created in it. Then add agents and write to them. Click an agent to see its private session in the current channel; "Reset" clears it, so that it starts from its starting prompt again.
 
-Ready-made programs are in the [releases](https://github.com/spacebench/athen/releases): they only need one of the three agent programs. Pushing a tag such as `v0.1.0` builds and publishes one (`RELEASE.md` holds its notes). To build the program yourself, as `target/release/athen`:
+Ready-made programs are in the [releases](https://github.com/spacebench/athen/releases): they only need one of the three agent programs. Pushing a tag such as `v0.1.0` builds and publishes one (`RELEASE.md` holds its notes). To build the program yourself, as `target/release/athen`, run `cargo build --release -p athen-gui`, after `./web.sh` if you want the web page in it.
+
+## On a server
+
+Athen is a server and its clients. When you open a folder in the window, the server is in the same program and ends with it. On another machine, run the server alone:
 
 ```bash
-cargo build --release -p athen-gui
+athen serve path/to/a/project/folder
 ```
+
+It prints a link, with a secret that gives every right in the project. The server only listens on its own machine, port 4242. To reach it from your computer, bring that port to you with SSH:
+
+```bash
+ssh -N -L 4242:127.0.0.1:4242 you@your-server
+```
+
+Then open the link in a browser, or paste it in the window: both are the same interface. Closing them stops nothing. To do without SSH, put an HTTPS proxy before the server.
 
 ## Channels opened by agents
 
@@ -51,11 +63,16 @@ Everything is kept in `.athen/` in the project folder.
 
 | File | What it holds |
 | --- | --- |
-| `core/src/lib.rs` | `Athen`: the actions, the dispatcher, a session's turn |
+| `api/src/lib.rs` | what the server and its clients say to each other: two calls, `look` and `act` |
+| `core/src/lib.rs` | `Athen`, the server: the actions, the dispatcher, a session's turn |
+| `core/src/server.rs` | its HTTP side: the API, the agents' tools, the web page |
 | `core/src/store.rs` | `Store`, and SQLite: implement it for another database |
 | `core/src/harness.rs` | `Harness`, Claude Code, and the list of agent programs |
 | `core/src/acp.rs` | every program that speaks the Agent Client Protocol: one entry in the list each |
-| `core/src/mcp.rs` | the MCP server |
-| `gui/src/main.rs` | the window, made with [Rune](https://github.com/anomalyco/rune) |
+| `core/src/mcp.rs` | the tools of the agents |
+| `gui/src/main.rs` | the window and the web page, made with [Rune](https://github.com/anomalyco/rune) |
+| `gui/src/link.rs` | their connection to the server |
+| `gui/src/server.rs` | `athen serve`, and the server inside the window |
+| `web.sh` | makes the web page from the same code |
 
-Another interface only needs `core`: see `core/examples/two_agents.rs`, which has no window.
+Another interface only needs the API. `core/examples/two_agents.rs` shows the server without any client.

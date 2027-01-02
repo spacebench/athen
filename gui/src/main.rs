@@ -1,119 +1,74 @@
 //! The window: the agents and the channels on the left, a channel's messages in the middle, and
-//! on the right the private session, in that channel, of the agent that is selected. It only calls `athen_core::Athen`.
+//! on the right the private session, in that channel, of the agent that is selected.
 //!
-//! It starts by asking for a project folder; `athen folder` opens that one directly.
+//! It is a client: it only talks to a server, with `link`. The same code is the web page.
+//!
+//! - `athen` asks for a project folder, or for the link of a server;
+//! - `athen folder` opens that one: the server is then in this program, and ends with it;
+//! - `athen http://127.0.0.1:4242/#...` connects to a server;
+//! - `athen serve folder [port]` is only the server.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use athen_core::{Agent, Athen, Entry, GENERAL, Message, Result, USER, harness};
+mod link;
+#[cfg(not(target_arch = "wasm32"))]
+mod server;
+
+use athen_api::{Action, Agent, Choice, Choices, Entry, GENERAL, Look, Problem, View};
+use link::Link;
 use rune::{
-    App, AppHandle, AppSpec, Color, Cx, El, FileDialogOptions, PopupMenuRequest, ScrollSpec, TextEdit, Tx, col, el,
-    oklch, row, text,
+    App, AppHandle, AppSpec, Color, Cx, El, PopupMenuRequest, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, Dialog, Field, Kit, Markdown, Menu, Select, SelectAppearance, SelectOption, SelectState,
     TextArea, TextInput,
 };
 use std::collections::HashSet;
-use std::path::Path;
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::ops::Deref;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 /// What tools receive and answer can be long: the session shows the first lines, then on
 /// demand this many characters.
 const LINES: usize = 3;
 const SHOWN: usize = 20_000;
 
-/// What the user is looking at.
-#[derive(Clone)]
-struct Place {
+/// What the window shows: a channel, perhaps an agent's session in it, and what the server said.
+struct Shown {
     channel: String,
     agent: Option<String>,
+    view: View,
 }
 
-/// What the window shows, read from the project each time something changes.
-struct Snapshot {
-    place: Place,
-    channels: Vec<String>,
-    agents: Vec<Agent>,
-    messages: Vec<Message>,
-    /// The session of the selected agent in the channel.
-    session: Vec<Entry>,
-    /// The sessions at work: agent and channel.
-    working: Vec<(String, String)>,
-    paused: bool,
-}
-
-impl Snapshot {
-    fn read(athen: &Athen, place: Place) -> Result<Self> {
-        Ok(Self {
-            channels: athen.channels()?,
-            agents: athen.agents()?,
-            messages: athen.messages(&place.channel)?,
-            session: match &place.agent {
-                Some(slug) => athen.session(slug, &place.channel)?,
-                None => vec![],
-            },
-            working: athen.working()?,
-            paused: athen.paused(),
-            place,
-        })
+impl Deref for Shown {
+    type Target = View;
+    fn deref(&self) -> &View {
+        &self.view
     }
+}
 
+impl Shown {
     fn works(&self, slug: &str) -> bool {
-        self.working.iter().any(|(a, c)| a == slug && *c == self.place.channel)
+        self.working.iter().any(|(a, c)| a == slug && *c == self.channel)
     }
 }
 
-/// The open project.
+/// The server it is connected to.
 struct Project {
-    name: String,
-    athen: Arc<Athen>,
-    place: Arc<Mutex<Place>>,
-    refresh: Sender<()>,
-    snap: Snapshot,
-}
-
-impl Project {
-    /// Open the project of a folder, or create it, and keep the window's snapshot up to date.
-    fn open(folder: &Path, handle: AppHandle<State>) -> Result<Self> {
-        let (refresh, changed) = mpsc::channel();
-        let ping = Mutex::new(refresh.clone());
-        let athen = Athen::open(folder, move || {
-            let _ = ping.lock().unwrap().send(());
-        })?;
-        let start = Place { channel: GENERAL.into(), agent: None };
-        let snap = Snapshot::read(&athen, start.clone())?;
-        let place = Arc::new(Mutex::new(start));
-        let (a, shown) = (athen.clone(), place.clone());
-        std::thread::spawn(move || {
-            while changed.recv().is_ok() {
-                while changed.try_recv().is_ok() {} // several changes, one refresh
-                let place = shown.lock().unwrap().clone();
-                if let Ok(snap) = Snapshot::read(&a, place) {
-                    handle.update(move |s, _| {
-                        if let Some(p) = &mut s.project {
-                            p.snap = snap
-                        }
-                    });
-                }
-            }
-        });
-        let name = std::path::absolute(folder)?.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into();
-        Ok(Self { name, athen, place, refresh, snap })
-    }
-
-    fn go(&self, change: impl FnOnce(&mut Place)) {
-        change(&mut self.place.lock().unwrap());
-        let _ = self.refresh.send(());
-    }
+    link: Link,
+    turn: Arc<AtomicU64>,
+    /// Nothing until its first answer.
+    shown: Option<Shown>,
 }
 
 struct State {
     handle: AppHandle<State>,
     project: Option<Project>,
-    /// The harnesses that work on this computer, and what they offer; why the others do not.
-    harnesses: Vec<(&'static str, harness::Choices)>,
-    problems: Vec<(&'static str, harness::Problem)>,
+    /// Stops the server that is in this program, if there is one.
+    close: Option<Box<dyn Fn()>>,
+    /// Why the server does not answer any more.
+    lost: Option<String>,
+    /// The link of a server being pasted.
+    address: TextEdit,
     /// Its command was just copied.
     copied: bool,
     /// The long tool entries shown in full.
@@ -135,7 +90,7 @@ struct State {
 struct Form {
     slug: TextEdit,
     prompt: TextEdit,
-    harness: &'static str,
+    harness: String,
     model: String,
     effort: String,
     error: Option<String>,
@@ -145,125 +100,201 @@ impl Form {
     fn new() -> Self {
         let mut slug = TextEdit::new("");
         slug.focused = true;
-        Self { slug, prompt: TextEdit::new(""), harness: "", model: String::new(), effort: String::new(), error: None }
+        Self {
+            slug,
+            prompt: TextEdit::new(""),
+            harness: String::new(),
+            model: String::new(),
+            effort: String::new(),
+            error: None,
+        }
     }
 
-    fn choose(&mut self, harness: &'static str, choices: &harness::Choices) {
-        let first = |list: &[harness::Choice]| list.first().map(|c| c.value.clone()).unwrap_or_default();
-        self.harness = harness;
+    fn choose(&mut self, harness: &str, choices: &Choices) {
+        let first = |list: &[Choice]| list.first().map(|c| c.value.clone()).unwrap_or_default();
+        self.harness = harness.into();
         self.model = first(&choices.models);
         self.effort = first(&choices.efforts);
     }
 }
 
 impl State {
-    fn open(&mut self, folder: &Path) {
-        match Project::open(folder, self.handle.clone()) {
-            Ok(project) => {
-                self.project = Some(project);
-                self.notice.clear();
-            }
-            Err(e) => self.notice = format!("Cannot open {}: {e}", folder.display()),
+    fn connect(&mut self, link: Link) {
+        let project = Project { link, turn: Arc::default(), shown: None };
+        project.link.follow(&self.handle, &project.turn, Look { channel: GENERAL.into(), ..Look::default() });
+        self.project = Some(project);
+        self.notice = "Connecting...".into();
+    }
+
+    fn connect_to_address(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let link = Link::parse(&self.address.text);
+        #[cfg(target_arch = "wasm32")]
+        let link = Link::for_page(&self.address.text);
+        match link {
+            Some(link) => self.connect(link),
+            None => self.notice = "This is not the link that \"athen serve\" gives.".into(),
+        }
+    }
+
+    /// The server said something: all there is, or only what is new.
+    fn show(&mut self, channel: String, agent: Option<String>, mut view: View, whole: bool) {
+        let Some(project) = &mut self.project else { return };
+        if self.lost.take().is_some() || project.shown.is_none() {
+            self.notice.clear();
+        }
+        if let (false, Some(had)) = (whole, project.shown.take()) {
+            view.messages.splice(0..0, had.view.messages);
+            view.entries.splice(0..0, had.view.entries);
+        }
+        project.shown = Some(Shown { channel, agent, view });
+    }
+
+    /// The server did not answer. Says if there is something to show.
+    fn lose(&mut self, why: String) -> bool {
+        if let Some(project) = self.project.take_if(|p| p.shown.is_none()) {
+            project.turn.fetch_add(1, SeqCst); // not connected yet: stop, and back to the first screen
+            self.notice = format!("Cannot connect: {why}.");
+            return true;
+        }
+        let why = Some(format!("Connection lost, trying again: {why}"));
+        std::mem::replace(&mut self.lost, why.clone()) != why
+    }
+
+    fn shown(&self) -> Option<&Shown> {
+        self.project.as_ref()?.shown.as_ref()
+    }
+
+    fn act(&self, action: Action, then: impl FnOnce(&mut State, athen_api::Answer) + Send + 'static) {
+        if let Some(project) = &self.project {
+            project.link.act(&self.handle, action, then);
+        }
+    }
+
+    fn look(&mut self, channel: String, agent: Option<String>) {
+        self.resetting = None;
+        if let Some(project) = &self.project {
+            project.link.follow(&self.handle, &project.turn, Look { channel, agent, ..Look::default() });
         }
     }
 
     fn select(&mut self, slug: Option<String>) {
-        let Some(project) = &self.project else { return };
-        self.resetting = None;
-        project.go(|place| place.agent = slug);
+        let Some(shown) = self.shown() else { return };
+        self.look(shown.channel.clone(), slug);
     }
 
     fn enter(&mut self, channel: String) {
-        let Some(project) = &self.project else { return };
-        self.resetting = None;
+        let Some(shown) = self.shown() else { return };
+        let agent = shown.agent.clone();
         self.notice.clear();
         self.draft.focused = true;
-        project.go(|place| place.channel = channel);
+        self.look(channel, agent);
     }
 
     fn add_channel(&mut self) {
-        let Some(project) = &self.project else { return };
-        match project.athen.add_channel(&self.new_channel.text) {
+        let name = self.new_channel.text.clone();
+        self.act(Action::AddChannel { name }, |s, answer| match answer {
             Ok(channel) => {
-                self.new_channel = TextEdit::new("");
-                self.enter(channel);
+                s.new_channel = TextEdit::new("");
+                s.enter(channel);
             }
-            Err(e) => self.notice = e.to_string(),
-        }
+            Err(e) => s.notice = e,
+        });
     }
 
     /// The first press asks, the second one clears the agent's context in this channel.
     fn reset(&mut self, slug: &str) {
-        let Some(project) = &self.project else { return };
+        let Some(shown) = self.shown() else { return };
+        let action = Action::Reset { agent: slug.into(), channel: shown.channel.clone() };
         if self.resetting.take().as_deref() != Some(slug) {
             self.resetting = Some(slug.into());
-        } else if let Err(e) = project.athen.reset(slug, &project.snap.place.channel) {
-            self.notice = e.to_string();
+        } else {
+            self.act(action, |s, answer| {
+                if let Err(e) = answer {
+                    s.notice = e;
+                }
+            });
         }
     }
 
     fn send(&mut self) {
-        let Some(project) = &self.project else { return };
-        match project.athen.post(&project.snap.place.channel, USER, &self.draft.text) {
-            Ok(said) => {
-                self.notice = if said.contains('@') {
-                    said
-                } else {
-                    format!("{said} Nobody is tagged: write @name to wake an agent.")
-                };
-                self.draft = TextEdit::new("");
-                self.draft.focused = true;
+        let Some(shown) = self.shown() else { return };
+        let (channel, text) = (shown.channel.clone(), self.draft.text.clone());
+        self.draft = TextEdit::new("");
+        self.draft.focused = true;
+        self.act(Action::Post { channel, text: text.clone() }, |s, answer| match answer {
+            Ok(said) if said.contains('@') => s.notice = said,
+            Ok(said) => s.notice = format!("{said} Nobody is tagged: write @name to wake an agent."),
+            Err(e) => {
+                s.notice = e;
+                if s.draft.text.is_empty() {
+                    s.draft = TextEdit::new(text); // not sent: it is given back
+                }
             }
-            Err(e) => self.notice = e.to_string(),
+        });
+    }
+
+    /// The agent programs that work where the server is.
+    fn harnesses(&self) -> impl Iterator<Item = (&str, &Choices)> {
+        let programs = self.shown().map(|s| s.programs.as_slice()).unwrap_or_default();
+        programs.iter().filter_map(|p| Some((p.name.as_str(), p.state.as_ref().ok()?)))
+    }
+
+    fn choose_harness(&mut self, name: Option<&str>) {
+        let chosen = self.harnesses().find(|(n, _)| name.is_none_or(|name| name == *n));
+        let chosen = chosen.map(|(n, c)| (n.to_string(), c.clone()));
+        if let (Some(form), Some((name, choices))) = (&mut self.form, chosen) {
+            form.choose(&name, &choices);
         }
     }
 
     fn new_agent(&mut self) {
-        let mut form = Form::new();
-        if let Some((name, choices)) = self.harnesses.first() {
-            form.choose(name, choices);
-        }
-        self.form = Some(form);
+        self.form = Some(Form::new());
+        self.choose_harness(None);
     }
 
     /// The problem that matters here: of an agent of the project, or Claude's when nothing works.
-    fn problem(&self) -> Option<&harness::Problem> {
-        let used = |name: &str| self.project.as_ref().is_some_and(|p| p.snap.agents.iter().any(|a| a.harness == name));
-        self.problems
-            .iter()
-            .find(|(name, _)| used(name) || (*name == "claude" && self.harnesses.is_empty()))
-            .map(|(_, p)| p)
+    fn problem(&self) -> Option<&Problem> {
+        let shown = self.shown()?;
+        let used = |name: &str| shown.agents.iter().any(|a| a.harness == name);
+        let none = self.harnesses().next().is_none();
+        let wanted = |name: &str| used(name) || (name == "claude" && none);
+        shown.programs.iter().filter(|p| wanted(&p.name)).find_map(|p| p.state.as_ref().err())
     }
 
     fn add_agent(&mut self) {
-        let (Some(project), Some(form)) = (&self.project, &mut self.form) else { return };
+        let Some(form) = &self.form else { return };
         let agent = Agent {
             slug: form.slug.text.trim().trim_start_matches('@').to_lowercase(),
-            harness: form.harness.into(),
+            harness: form.harness.clone(),
             model: form.model.clone(),
             effort: form.effort.clone(),
             prompt: form.prompt.text.trim().into(),
         };
-        match project.athen.add_agent(&agent) {
-            Ok(()) => self.form = None,
-            Err(e) => form.error = Some(e.to_string()),
-        }
+        self.act(Action::AddAgent(agent), |s, answer| match answer {
+            Ok(_) => s.form = None,
+            Err(e) => {
+                if let Some(form) = &mut s.form {
+                    form.error = Some(e);
+                }
+            }
+        });
     }
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let k = &Kit::neutral(dark);
-    let Some(project) = &s.project else { return start(s, k) };
+    let Some(snap) = s.shown() else { return start(s, k) };
     let mut layer = vec![];
     let mut body = row()
         .w_full()
         .h_full()
         .fill(k.c.page)
-        .child(sidebar(s, project, k, dark).key("sidebar"))
-        .child(channel(s, &project.snap, k, dark).key("channel-pane"));
-    if let Some(slug) = &project.snap.place.agent {
-        body = body.child(session(s, &project.snap, slug, k, dark).key("session-pane"));
+        .child(sidebar(s, snap, k, dark).key("sidebar"))
+        .child(channel(s, snap, k, dark).key("channel-pane"));
+    if let Some(slug) = &snap.agent {
+        body = body.child(session(s, snap, slug, k, dark).key("session-pane"));
     }
     if let Some(form) = &s.form {
         form_dialog(s, form, k, dark, &mut layer);
@@ -283,35 +314,54 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     rune_kit::root(body, layer)
 }
 
-/// The first screen: choose the project's folder.
+/// The first screen: open a folder, or connect to a server.
 fn start(s: &State, k: &Kit) -> El {
-    let open = |_: &mut State, tx: &mut Tx| {
-        tx.open_folder(FileDialogOptions::default(), |s: &mut State, answer, _| match answer {
-            Ok(Some(folder)) => s.open(&folder),
-            Ok(None) => {}
-            Err(e) => s.notice = e.0,
-        });
-    };
-    col()
+    let note = |words: &str| text(words).font(k.ty.ui).color(k.c.text_muted);
+    let screen = col()
         .w_full()
         .h_full()
         .center()
         .gap(14.0)
         .fill(k.c.page)
-        .child(text("Athen").font(rune::TextStyle::new(28.0, 560.0).lh(36.0)).color(k.c.text_base))
+        .child(text("Athen").font(rune::TextStyle::new(28.0, 560.0).lh(36.0)).color(k.c.text_base));
+    #[cfg(not(target_arch = "wasm32"))]
+    let screen = screen
+        .child(note("Choose the folder your agents will work in, or create a new one."))
         .child(
-            text("Choose the folder your agents will work in, or create a new one.")
-                .font(k.ty.ui)
-                .color(k.c.text_muted),
+            Button::new("Open a folder")
+                .variant(ButtonVariant::Contrast)
+                .on_press(server::choose_folder)
+                .build(k)
+                .key("open"),
         )
-        .child(Button::new("Open a folder").variant(ButtonVariant::Contrast).on_press(open).build(k).key("open"))
-        .children(s.problem().map(|p| problem(p, s.copied, k)))
-        .child(text(s.notice.clone()).font(k.ty.small).color(k.c.danger.fg).max_w(600.0).wrap())
+        .child(note("Or connect to a server:").mt(24.0));
+    screen
+        .child(
+            row()
+                .w(420.0)
+                .gap(8.0)
+                .items_center()
+                .child(
+                    el().grow(1.0).child(
+                        TextInput::new(&s.address)
+                            .label("Link")
+                            .placeholder("The link that \"athen serve\" gives")
+                            .width(None)
+                            .on_edit(|s: &mut State| &mut s.address)
+                            .on_submit(|s: &mut State, _: &mut Tx| s.connect_to_address())
+                            .build(k)
+                            .key("address")
+                            .w_full(),
+                    ),
+                )
+                .child(Button::new("Connect").on_press(|s: &mut State| s.connect_to_address()).build(k).key("connect")),
+        )
+        .child(note(&s.notice).max_w(600.0).wrap())
 }
 
 /// What prevents the agents from running, with the command to paste.
-fn problem(p: &harness::Problem, copied: bool, k: &Kit) -> El {
-    let command = p.command;
+fn problem(p: &Problem, copied: bool, k: &Kit) -> El {
+    let command = p.command.to_string();
     let words = |words: &str| text(words).font(k.ty.ui).color(k.c.text_base).w_full().wrap();
     col()
         .w(520.0)
@@ -321,16 +371,16 @@ fn problem(p: &harness::Problem, copied: bool, k: &Kit) -> El {
         .radius(10.0)
         .fill(k.c.layer_02)
         .border(1.0, k.c.warning.fg)
-        .child(text(p.title).font(k.ty.body_medium).color(k.c.warning.fg))
-        .child(words(p.why))
-        .child(words(p.place).font(k.ty.ui_medium))
+        .child(text(p.title.as_ref()).font(k.ty.body_medium).color(k.c.warning.fg))
+        .child(words(&p.why))
+        .child(words(&p.place).font(k.ty.ui_medium))
         .child(
             row()
                 .w_full()
                 .gap(8.0)
                 .items_center()
                 .child(
-                    text(command)
+                    text(command.as_str())
                         .font(k.ty.mono)
                         .color(k.c.text_base)
                         .selectable(true)
@@ -344,18 +394,17 @@ fn problem(p: &harness::Problem, copied: bool, k: &Kit) -> El {
                     Button::new(if copied { "Copied" } else { "Copy" })
                         .variant(ButtonVariant::Contrast)
                         .on_press(move |s: &mut State, tx: &mut Tx| {
-                            tx.copy(command);
+                            tx.copy(command.as_str());
                             s.copied = true;
                         })
                         .build(k)
                         .key("copy-command"),
                 ),
         )
-        .child(words(p.then))
+        .child(words(&p.then))
 }
 
-fn sidebar(s: &State, project: &Project, k: &Kit, dark: bool) -> El {
-    let snap = &project.snap;
+fn sidebar(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
     let title = |label: &str| text(label).font(k.ty.small_medium).color(k.c.text_faint).px(8.0);
     let dot = |on: bool| el().size(8.0, 8.0).radius(4.0).fill(if on { k.c.success.fg } else { k.c.border_base });
     let item = |key: String, on: bool| {
@@ -378,7 +427,7 @@ fn sidebar(s: &State, project: &Project, k: &Kit, dark: bool) -> El {
     let mut channels =
         col().key("channels").w_full().grow(1.0).min_h(200.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
     for c in &snap.channels {
-        let (name, on) = (c.clone(), *c == snap.place.channel);
+        let (name, on) = (c.clone(), *c == snap.channel);
         channels = channels.child(
             item(format!("channel-{c}"), on)
                 .label(format!("Channel {c}"))
@@ -398,7 +447,7 @@ fn sidebar(s: &State, project: &Project, k: &Kit, dark: bool) -> El {
     let mut agents =
         col().key("agents").w_full().shrink().min_h(48.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
     for a in &snap.agents {
-        let (slug, on) = (a.slug.clone(), snap.place.agent.as_ref() == Some(&a.slug));
+        let (slug, on) = (a.slug.clone(), snap.agent.as_ref() == Some(&a.slug));
         let about = format!("{} · {} · {}", a.harness, a.model, a.effort);
         agents = agents.child(
             item(format!("agent-{slug}"), on)
@@ -414,13 +463,13 @@ fn sidebar(s: &State, project: &Project, k: &Kit, dark: bool) -> El {
         .padding(12.0)
         .gap(10.0)
         .fill(k.c.layer_01)
-        .child(text(project.name.clone()).font(k.ty.body_medium).color(k.c.text_base).px(8.0).truncate())
+        .child(text(snap.project.clone()).font(k.ty.body_medium).color(k.c.text_base).px(8.0).truncate())
         .child(title("Agents"))
         .child(agents)
         .child(
             Button::new("Add an agent")
                 .variant(ButtonVariant::Neutral)
-                .disabled(s.harnesses.is_empty())
+                .disabled(s.harnesses().next().is_none())
                 .on_press(|s: &mut State| s.new_agent())
                 .build(k)
                 .key("add-agent"),
@@ -430,9 +479,11 @@ fn sidebar(s: &State, project: &Project, k: &Kit, dark: bool) -> El {
         .child(new)
 }
 
-fn channel(s: &State, snap: &Snapshot, k: &Kit, dark: bool) -> El {
-    let status = if let Some(problem) = s.problem() {
-        problem.title
+fn channel(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
+    let status = if let Some(lost) = &s.lost {
+        lost.as_str()
+    } else if let Some(problem) = s.problem() {
+        problem.title.as_ref()
     } else if snap.paused {
         "Paused: nobody is woken up"
     } else {
@@ -443,22 +494,18 @@ fn channel(s: &State, snap: &Snapshot, k: &Kit, dark: bool) -> El {
         .w_full()
         .items_center()
         .gap(12.0)
-        .child(text(format!("# {}", snap.place.channel)).font(k.ty.body_medium).color(k.c.text_base))
+        .child(text(format!("# {}", snap.channel)).font(k.ty.body_medium).color(k.c.text_base))
         .child(text(status).font(k.ty.small).color(k.c.warning.fg).grow(1.0).truncate())
         .child(
             Button::new(if pause { "Resume" } else { "Pause" })
                 .variant(if pause { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
-                .on_press(move |s: &mut State| {
-                    if let Some(p) = &s.project {
-                        p.athen.set_paused(!pause)
-                    }
-                })
+                .on_press(move |s: &mut State| s.act(Action::Pause(!pause), |_, _| {}))
                 .build(k)
                 .key("pause"),
         );
 
     let mut list = col()
-        .key(format!("messages-{}", snap.place.channel))
+        .key(format!("messages-{}", snap.channel))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -485,7 +532,7 @@ fn channel(s: &State, snap: &Snapshot, k: &Kit, dark: bool) -> El {
                         .items_center()
                         .child(text(format!("@{}", m.sender)).font(k.ty.ui_medium).color(hue(&m.sender, dark)))
                         .children(
-                            (m.origin != snap.place.channel)
+                            (m.origin != snap.channel)
                                 .then(|| text(format!("from #{}", m.origin)).font(k.ty.small).color(k.c.text_accent)),
                         )
                         .child(text(format!("{} · {time} UTC", m.id)).font(k.ty.small).color(k.c.text_faint)),
@@ -525,14 +572,15 @@ fn channel(s: &State, snap: &Snapshot, k: &Kit, dark: bool) -> El {
         .padding(16.0)
         .gap(12.0)
         .child(header)
+        .children(s.problem().map(|p| problem(p, s.copied, k)))
         .child(list)
         .child(text(s.notice.clone()).font(k.ty.small).color(k.c.text_muted).truncate())
         .child(composer)
 }
 
-fn session(s: &State, snap: &Snapshot, slug: &str, k: &Kit, dark: bool) -> El {
+fn session(s: &State, snap: &Shown, slug: &str, k: &Kit, dark: bool) -> El {
     let (asked, working) = (s.resetting.as_deref() == Some(slug), snap.works(slug));
-    let entries = &snap.session;
+    let entries = &snap.entries;
     let name = slug.to_string();
     let reset = Button::new(if asked { "Clear its context?" } else { "Reset" })
         .variant(if asked { ButtonVariant::Danger } else { ButtonVariant::Ghost })
@@ -545,7 +593,7 @@ fn session(s: &State, snap: &Snapshot, slug: &str, k: &Kit, dark: bool) -> El {
         .items_center()
         .gap(8.0)
         .child(
-            text(format!("@{slug} in #{}", snap.place.channel))
+            text(format!("@{slug} in #{}", snap.channel))
                 .font(k.ty.body_medium)
                 .color(hue(slug, dark))
                 .grow(1.0)
@@ -554,7 +602,7 @@ fn session(s: &State, snap: &Snapshot, slug: &str, k: &Kit, dark: bool) -> El {
         .child(reset)
         .child(Button::new("Close").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.select(None)).build(k));
     let mut list = col()
-        .key(format!("session-{slug}-{}", snap.place.channel))
+        .key(format!("session-{slug}-{}", snap.channel))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -663,20 +711,15 @@ fn form_dialog(s: &State, form: &Form, k: &Kit, dark: bool, layer: &mut Vec<El>)
             .build(k, &mut menus);
         Field::new().label(label).control(select).build(k).grow(1.0)
     };
-    let choices = s.harnesses.iter().find(|(name, _)| *name == form.harness).map(|(_, c)| c);
-    let options = |list: Option<&Vec<harness::Choice>>| {
+    let choices = s.harnesses().find(|(name, _)| *name == form.harness).map(|(_, c)| c);
+    let options = |list: Option<&Vec<Choice>>| {
         list.into_iter().flatten().map(|c| SelectOption::new(c.value.clone(), c.label.clone())).collect()
     };
-    let names = s.harnesses.iter().map(|(name, _)| SelectOption::new(*name, *name)).collect();
+    let names = s.harnesses().map(|(name, _)| SelectOption::new(name, name)).collect();
     let choices = row()
         .w_full()
         .gap(12.0)
-        .child(select(0, "Harness", names, form.harness, |s, v| {
-            let chosen = s.harnesses.iter().find(|(name, _)| *name == v);
-            if let (Some(f), Some((name, choices))) = (&mut s.form, chosen) {
-                f.choose(name, choices);
-            }
-        }))
+        .child(select(0, "Harness", names, &form.harness, |s, v| s.choose_harness(Some(v))))
         .child(select(1, "Model", options(choices.map(|c| &c.models)), &form.model, |s, v| {
             if let Some(f) = &mut s.form {
                 f.model = v.into()
@@ -741,38 +784,30 @@ fn hue(slug: &str, dark: bool) -> Color {
 }
 
 fn main() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|a| a == "serve") {
+            if let Err(e) = server::serve(&args[1..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     let app = App::new(AppSpec::<State> {
         min_size: Some((760.0, 420.0)),
-        scenes: &[
-            ("session", |s| {
-                let slug = s.project.as_ref().and_then(|p| p.snap.agents.first()).map(|a| a.slug.clone());
-                s.select(slug);
-            }),
-            ("new-agent", |s| s.new_agent()),
-        ],
+        scenes: &[("new-agent", |s| s.new_agent())],
         ..AppSpec::new("Athen", (1180.0, 760.0), || unreachable!(), view)
     });
     let handle = app.handle();
-    // Each harness answers in its own time: Claude at once, the others after a few seconds.
-    for h in harness::HARNESSES {
-        let checked = app.handle();
-        std::thread::spawn(move || {
-            let answer = h.check();
-            checked.update(move |s, _| match answer {
-                Ok(choices) => {
-                    s.harnesses.push((h.name(), choices));
-                    s.harnesses.sort_by_key(|(name, _)| harness::HARNESSES.iter().position(|h| h.name() == *name));
-                }
-                Err(problem) => s.problems.push((h.name(), problem)),
-            });
-        });
-    }
     app.init(move || {
         let mut state = State {
             handle,
             project: None,
-            harnesses: vec![],
-            problems: vec![],
+            close: None,
+            lost: None,
+            address: TextEdit::new(""),
             copied: false,
             unfolded: HashSet::new(),
             resetting: None,
@@ -783,15 +818,20 @@ fn main() {
             form: None,
             menus: Default::default(),
         };
-        if let Some(folder) = rune::extra_args().first() {
-            state.open(Path::new(folder));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(place) = rune::extra_args().first() {
+            state.open_or_connect(place);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(link) = Link::of_page() {
+            state.connect(link);
         }
         state
     })
     .on_popup_menu(|s, menu, _| s.menu = Some(menu))
     .on_quit(|s, _| {
-        if let Some(p) = &s.project {
-            p.athen.close()
+        if let Some(close) = &s.close {
+            close()
         }
     })
     .run();

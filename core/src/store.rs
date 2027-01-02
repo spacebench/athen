@@ -16,7 +16,8 @@ pub trait Store: Send + Sync {
 
     /// Add a message to a channel, which is created if needed, written from `origin`, with one pending delivery per recipient.
     fn post(&self, channel: &str, origin: &str, sender: &str, text: &str, recipients: &[String]) -> Result<i64>;
-    fn messages(&self, channel: &str) -> Result<Vec<Message>>;
+    /// The messages of a channel after the one with this id.
+    fn messages(&self, channel: &str, after: i64) -> Result<Vec<Message>>;
     /// Add a channel, if it does not exist.
     fn add_channel(&self, name: &str) -> Result<()>;
     /// Oldest first: 'general', then the others.
@@ -34,7 +35,7 @@ pub trait Store: Send + Sync {
     /// Keep the id the harness gave to a session, to resume it.
     fn set_session(&self, s: &Session, id: &str) -> Result<()>;
     fn add_entry(&self, s: &Session, kind: &str, text: &str) -> Result<()>;
-    fn entries(&self, agent: &str, channel: &str) -> Result<Vec<Entry>>;
+    fn entries(&self, agent: &str, channel: &str, after: i64) -> Result<Vec<Entry>>;
     /// Forget a session, unless it is working; says whether it was done.
     fn reset(&self, agent: &str, channel: &str) -> Result<bool>;
 }
@@ -214,11 +215,12 @@ impl Store for Sqlite {
         Ok(id)
     }
 
-    fn messages(&self, channel: &str) -> Result<Vec<Message>> {
+    fn messages(&self, channel: &str, after: i64) -> Result<Vec<Message>> {
         let db = self.db();
-        let mut stmt =
-            db.prepare("SELECT id, sender, text, created_at, origin FROM messages WHERE channel = ? ORDER BY id")?;
-        Ok(stmt.query_map([channel], message)?.collect::<rusqlite::Result<_>>()?)
+        let mut stmt = db.prepare(
+            "SELECT id, sender, text, created_at, origin FROM messages WHERE channel = ? AND id > ? ORDER BY id",
+        )?;
+        Ok(stmt.query_map(params![channel, after], message)?.collect::<rusqlite::Result<_>>()?)
     }
 
     fn add_channel(&self, name: &str) -> Result<()> {
@@ -314,12 +316,15 @@ impl Store for Sqlite {
         Ok(())
     }
 
-    fn entries(&self, agent: &str, channel: &str) -> Result<Vec<Entry>> {
+    fn entries(&self, agent: &str, channel: &str, after: i64) -> Result<Vec<Entry>> {
         let db = self.db();
-        let mut stmt =
-            db.prepare("SELECT id, kind, text FROM session_events WHERE agent = ? AND channel = ? ORDER BY id")?;
+        let mut stmt = db.prepare(
+            "SELECT id, kind, text FROM session_events WHERE agent = ? AND channel = ? AND id > ? ORDER BY id",
+        )?;
         Ok(stmt
-            .query_map([agent, channel], |r| Ok(Entry { id: r.get(0)?, kind: r.get(1)?, text: r.get(2)? }))?
+            .query_map(params![agent, channel, after], |r| {
+                Ok(Entry { id: r.get(0)?, kind: r.get(1)?, text: r.get(2)? })
+            })?
             .collect::<rusqlite::Result<_>>()?)
     }
 

@@ -1,0 +1,177 @@
+//! The connection to a server, the same on a computer and in a browser: see `athen_api`.
+use crate::State;
+use athen_api::{Action, Answer, Look, View};
+use rune::AppHandle;
+use serde::{Serialize, de::DeserializeOwned};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+#[derive(Clone)]
+pub struct Link {
+    address: String,
+    secret: String,
+}
+
+impl Link {
+    /// From what the server gives: `http://127.0.0.1:4242/#secret`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (address, secret) = text.trim().split_once('#')?;
+        let address = address.trim_end_matches('/').to_string();
+        (!secret.is_empty()).then(|| Self { address, secret: secret.into() })
+    }
+
+    async fn call<Q: Serialize, A: DeserializeOwned>(&self, path: &str, question: &Q) -> Result<A, String> {
+        let question = serde_json::to_string(question).map_err(|e| e.to_string())?;
+        let answer = platform::post(&format!("{}/api/{path}", self.address), &self.secret, question).await?;
+        serde_json::from_str(&answer).map_err(|_| "this server and this window are not the same version".into())
+    }
+
+    /// Ask for something, and do `then` with the answer.
+    pub fn act(
+        &self,
+        handle: &AppHandle<State>,
+        action: Action,
+        then: impl FnOnce(&mut State, Answer) + Send + 'static,
+    ) {
+        let (link, handle) = (self.clone(), handle.clone());
+        platform::spawn(async move {
+            let answer = link.call("act", &action).await.unwrap_or_else(Err);
+            handle.update(move |s, _| then(s, answer));
+        });
+    }
+
+    /// Keep the window up to date with what `look` is about, until `turn` changes: each call
+    /// takes the next turn, which ends the previous one.
+    pub fn follow(&self, handle: &AppHandle<State>, turn: &Arc<AtomicU64>, mut look: Look) {
+        let (link, handle, turn) = (self.clone(), handle.clone(), turn.clone());
+        let mine = turn.fetch_add(1, SeqCst) + 1;
+        platform::spawn(async move {
+            while turn.load(SeqCst) == mine {
+                match link.call::<_, View>("look", &look).await {
+                    Ok(view) => {
+                        let whole = view.epoch != look.epoch;
+                        let news = whole || view.version != look.version;
+                        let last = |new: Option<i64>, old| new.unwrap_or(if whole { 0 } else { old });
+                        look.message = last(view.messages.last().map(|m| m.id), look.message);
+                        look.entry = last(view.entries.last().map(|e| e.id), look.entry);
+                        (look.epoch, look.version) = (view.epoch.clone(), view.version);
+                        let (channel, agent, turn) = (look.channel.clone(), look.agent.clone(), turn.clone());
+                        handle.update_if(move |s, _| {
+                            let current = turn.load(SeqCst) == mine;
+                            if current {
+                                s.show(channel, agent, view, whole);
+                            }
+                            current && news
+                        });
+                    }
+                    Err(e) => {
+                        let turn = turn.clone();
+                        handle.update_if(move |s, _| turn.load(SeqCst) == mine && s.lose(e));
+                        platform::wait(2000).await;
+                    }
+                }
+            }
+        });
+    }
+}
+
+const REFUSED: &str = "the server refuses this link";
+
+#[cfg(not(target_arch = "wasm32"))]
+mod platform {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    /// Nothing here ever waits for another task: each future has its thread, and ends at once.
+    pub fn spawn(task: impl Future<Output = ()> + Send + 'static) {
+        std::thread::spawn(move || {
+            let mut task = Box::pin(task);
+            while let Poll::Pending = task.as_mut().poll(&mut Context::from_waker(Waker::noop())) {}
+        });
+    }
+
+    pub async fn wait(ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    pub async fn post(url: &str, secret: &str, body: String) -> Result<String, String> {
+        let request = ureq::post(url)
+            .config()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(60)))
+            .build()
+            .header("Authorization", format!("Bearer {secret}"))
+            .content_type("application/json");
+        let mut answer = request.send(body).map_err(|e| e.to_string())?;
+        match answer.status().as_u16() {
+            200 => answer.body_mut().with_config().limit(1 << 30).read_to_string().map_err(|e| e.to_string()),
+            401 => Err(super::REFUSED.into()),
+            code => Err(format!("the server answers {code}")),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod platform {
+    use std::future::Future;
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen(inline_js = r#"
+        export async function post(url, secret, body) {
+            const headers = { "Authorization": "Bearer " + secret, "Content-Type": "application/json" };
+            const answer = await fetch(url.replace(/^\//, ""), { method: "POST", headers, body });
+            if (!answer.ok) throw answer.status;
+            return await answer.text();
+        }
+        export const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+        // The secret comes once in the address of the page, and is then kept by the browser.
+        export function secret() {
+            if (location.hash.length > 1) {
+                localStorage.setItem("athen", location.hash.slice(1));
+                history.replaceState(null, "", location.pathname);
+            }
+            return localStorage.getItem("athen") ?? "";
+        }
+        export const keep = (secret) => localStorage.setItem("athen", secret);
+    "#)]
+    extern "C" {
+        #[wasm_bindgen(catch, js_name = post)]
+        async fn js_post(url: &str, secret: &str, body: &str) -> Result<JsValue, JsValue>;
+        #[wasm_bindgen(js_name = wait)]
+        async fn js_wait(ms: f64) -> JsValue;
+        pub fn secret() -> String;
+        pub fn keep(secret: &str);
+    }
+
+    pub fn spawn(task: impl Future<Output = ()> + 'static) {
+        wasm_bindgen_futures::spawn_local(task);
+    }
+
+    pub async fn wait(ms: u64) {
+        js_wait(ms as f64).await;
+    }
+
+    pub async fn post(url: &str, secret: &str, body: String) -> Result<String, String> {
+        match js_post(url, secret, &body).await {
+            Ok(text) => Ok(text.as_string().unwrap_or_default()),
+            Err(e) if e.as_f64() == Some(401.0) => Err(super::REFUSED.into()),
+            Err(e) if e.as_f64().is_some() => Err(format!("the server answers {}", e.as_f64().unwrap())),
+            Err(_) => Err("the server does not answer".into()),
+        }
+    }
+}
+
+/// In a browser, the server is the one that gave the page.
+#[cfg(target_arch = "wasm32")]
+impl Link {
+    pub fn of_page() -> Option<Self> {
+        Self::parse(&format!("#{}", platform::secret()))
+    }
+
+    pub fn for_page(text: &str) -> Option<Self> {
+        let secret = text.trim().rsplit('#').next()?;
+        platform::keep(secret);
+        Self::parse(&format!("#{secret}"))
+    }
+}

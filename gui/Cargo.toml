@@ -7,7 +7,30 @@ edition.workspace = true
 name = "athen"
 path = "src/main.rs"
 
+# What the window needs everywhere, browsers included.
 [dependencies]
+athen-api = { path = "../api" }
+rune = { workspace = true, features = [
+    "a11y-tree",
+    "cpu-boot",
+    "desktop-shell",
+    "embedded-fonts",
+    "layer-effects",
+    "partial-damage",
+    "retained-paint",
+    "text-edit",
+    "web-browser",
+] }
+rune-kit = { workspace = true, features = ["markdown", "menu"] }
+serde = "1"
+serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 athen-core = { path = "../core" }
-rune = { workspace = true, features = ["native-file-dialog"] }
-rune-kit = { workspace = true, features = ["markdown"] }
+rune = { workspace = true, features = ["default", "native-file-dialog"] }
+rune-kit = { workspace = true, features = ["default"] }
+ureq = { version = "3", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"

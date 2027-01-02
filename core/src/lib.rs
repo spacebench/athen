@@ -1,13 +1,16 @@
 //! Athen: agents that tag each other on a message bus.
 //!
-//! `Athen` is the whole system behind a few actions (`add_agent`, `post`, `set_paused`...).
-//! An interface (GUI, web, command line) only calls these.
+//! This is the server. `Athen` is the whole system; its clients (the window, the web page) use it through
+//! the API in `athen_api`.
 mod acp;
 pub mod harness;
 mod mcp;
+mod server;
 mod store;
 
+pub use athen_api::*;
 use harness::{Event, Turn};
+pub use server::File as PageFile;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
@@ -15,27 +18,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 pub use store::{Sqlite, Store};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// The channel every project has.
-pub const GENERAL: &str = "general";
 const BAD_CHANNEL: &str = "a channel's name is made of letters, digits, - and _";
-/// The human's name on the bus.
-pub const USER: &str = "user";
-
-#[derive(Clone, Default, Debug)]
-pub struct Agent {
-    pub slug: String,
-    pub harness: String,
-    pub model: String,
-    pub effort: String,
-    pub prompt: String,
-}
-
 /// An agent in a channel: this is what a tag wakes up.
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -45,72 +34,42 @@ pub struct Session {
     pub id: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-pub struct Message {
-    pub id: i64,
-    pub sender: String,
-    pub text: String,
-    pub created_at: String,
-    /// The channel its sender was working in, which can be another one.
-    pub origin: String,
-}
-
-/// One thing that happened in a session.
-#[derive(Clone, Debug)]
-pub struct Entry {
-    pub id: i64,
-    pub kind: String,
-    pub text: String,
-}
-
-impl Entry {
-    /// For a tool call: one of its arguments, if it is a text.
-    pub fn arg(&self, name: &str) -> Option<String> {
-        let args: serde_json::Value = serde_json::from_str(self.text.split_once(' ')?.1).ok()?;
-        args[name].as_str().map(String::from)
-    }
-
-    /// For a tool call: the tool's name, and the values it was given.
-    pub fn tool(&self) -> (&str, String) {
-        let (name, json) = self.text.split_once(' ').unwrap_or((&self.text, ""));
-        let args = match serde_json::from_str(json) {
-            Ok(serde_json::Value::Object(args)) => args
-                .values()
-                .map(|v| v.as_str().map_or_else(|| v.to_string(), String::from))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => json.into(),
-        };
-        (name, args)
-    }
-}
-
 pub struct Athen {
     store: Box<dyn Store>,
     /// The project folder, where every agent works.
     folder: PathBuf,
-    url: String,
+    /// The address of the server.
+    address: String,
+    /// The user's secret: it gives every right in the project.
+    secret: String,
     tokens: Mutex<HashMap<String, (String, String)>>, // token -> agent, channel
     paused: AtomicBool,
     closed: AtomicBool,
     running: Mutex<HashMap<String, Child>>, // by token
     wake: Sender<()>,
-    on_change: Box<dyn Fn() + Send + Sync>,
+    programs: Mutex<Vec<Program>>,
+    /// Changes each time something does, for the clients that wait for it.
+    version: Mutex<u64>,
+    changed: Condvar,
+    /// Changes when what the clients have is no longer true.
+    epoch: Mutex<String>,
     _lock: File,
 }
 
 impl Athen {
-    /// Open the project in `folder`, and start its MCP server and dispatcher. `on_change` is
-    /// called, from any thread, each time there is something new to show.
-    pub fn open(folder: &Path, on_change: impl Fn() + Send + Sync + 'static) -> Result<Arc<Self>> {
+    /// Open the project in `folder`, and start its server, on a free port if `port` is 0, and its
+    /// dispatcher. `page` has the files of the web page.
+    pub fn open(folder: &Path, port: u16, page: &'static [PageFile]) -> Result<Arc<Self>> {
         let folder = std::path::absolute(folder)?;
         let dir = folder.join(".athen");
         std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(".gitignore"), "*\n")?; // the sessions and the secret are not for Git
         let lock = File::create(dir.join("lock"))?;
         lock.try_lock().map_err(|_| "this project is already open in another window")?;
 
         let store = Box::new(Sqlite::open(&dir.join("athen.db"))?);
-        let server = tiny_http::Server::http("127.0.0.1:0")?;
+        let server =
+            tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| format!("cannot use the port {port}: {e}"))?;
         let (wake, woken) = mpsc::channel();
         let athen = Arc::new(Self {
             // Nothing starts by itself: work left from last time waits for the user.
@@ -119,17 +78,86 @@ impl Athen {
             store,
             folder,
             wake,
-            url: format!("http://{}/mcp", server.server_addr()),
+            address: format!("http://{}", server.server_addr()),
+            secret: secret(&dir.join("secret"))?,
             tokens: Mutex::default(),
             running: Mutex::default(),
-            on_change: Box::new(on_change),
+            programs: Mutex::default(),
+            version: Mutex::new(1),
+            changed: Condvar::new(),
+            epoch: Mutex::new(uuid::Uuid::new_v4().to_string()),
             _lock: lock,
         });
         let a = athen.clone();
-        std::thread::spawn(move || mcp::serve(server, a));
+        std::thread::spawn(move || server::serve(server, a, page));
         let a = athen.clone();
         std::thread::spawn(move || woken.iter().for_each(|()| a.dispatch()));
         Ok(athen)
+    }
+
+    /// Where a client connects, with the user's secret: `http://127.0.0.1:4242/#...`.
+    pub fn link(&self) -> String {
+        format!("{}/#{}", self.address, self.secret)
+    }
+
+    fn is_user(&self, secret: &str) -> bool {
+        secret == self.secret
+    }
+
+    fn change(&self) {
+        *self.version.lock().unwrap() += 1;
+        self.changed.notify_all();
+    }
+
+    /// See which agent programs work here. Each answers in its own time: Claude at once, the
+    /// others after a few seconds.
+    pub fn check_programs(self: &Arc<Self>) {
+        for h in harness::HARNESSES {
+            let athen = self.clone();
+            std::thread::spawn(move || {
+                let program = Program { name: h.name().into(), state: h.check() };
+                let mut programs = athen.programs.lock().unwrap();
+                programs.push(program);
+                programs.sort_by_key(|p| harness::HARNESSES.iter().position(|h| h.name() == p.name));
+                drop(programs);
+                athen.change();
+            });
+        }
+    }
+
+    /// What a client shows, as soon as it is newer than what it has, or after `wait`.
+    fn look(&self, look: &Look, wait: Duration) -> Result<View> {
+        let same = |version: &mut u64| *version == look.version && *self.epoch.lock().unwrap() == look.epoch;
+        let version = *self.changed.wait_timeout_while(self.version.lock().unwrap(), wait, same).unwrap().0;
+        let epoch = self.epoch.lock().unwrap().clone();
+        let (message, entry) = if epoch == look.epoch { (look.message, look.entry) } else { (0, 0) };
+        Ok(View {
+            version,
+            epoch,
+            project: self.folder.file_name().unwrap_or(self.folder.as_os_str()).to_string_lossy().into(),
+            programs: self.programs.lock().unwrap().clone(),
+            agents: self.agents()?,
+            channels: self.channels()?,
+            working: self.working()?,
+            paused: self.paused(),
+            messages: self.store.messages(&look.channel, message)?,
+            entries: match &look.agent {
+                Some(agent) => self.store.entries(agent, &look.channel, entry)?,
+                None => vec![],
+            },
+        })
+    }
+
+    /// Do what the user asks.
+    fn act(&self, action: Action) -> Result<String> {
+        match action {
+            Action::Post { channel, text } => return self.post(&channel, USER, &text),
+            Action::AddChannel { name } => return self.add_channel(&name),
+            Action::AddAgent(agent) => self.add_agent(&agent)?,
+            Action::Reset { agent, channel } => self.reset(&agent, &channel)?,
+            Action::Pause(paused) => self.set_paused(paused),
+        }
+        Ok(String::new())
     }
 
     pub fn add_agent(&self, agent: &Agent) -> Result<()> {
@@ -145,7 +173,7 @@ impl Athen {
         }
         harness::find(&agent.harness).ok_or("unknown harness")?;
         self.store.add_agent(agent)?;
-        (self.on_change)();
+        self.change();
         Ok(())
     }
 
@@ -157,7 +185,7 @@ impl Athen {
     pub fn add_channel(&self, name: &str) -> Result<String> {
         let name = channel_name(name).ok_or(BAD_CHANNEL)?;
         self.store.add_channel(&name)?;
-        (self.on_change)();
+        self.change();
         Ok(name)
     }
 
@@ -167,7 +195,7 @@ impl Athen {
     }
 
     pub fn messages(&self, channel: &str) -> Result<Vec<Message>> {
-        self.store.messages(channel)
+        self.store.messages(channel, 0)
     }
 
     /// The sessions at work: agent and channel.
@@ -177,7 +205,7 @@ impl Athen {
 
     /// An agent's private session in a channel.
     pub fn session(&self, slug: &str, channel: &str) -> Result<Vec<Entry>> {
-        self.store.entries(slug, channel)
+        self.store.entries(slug, channel, 0)
     }
 
     /// Clear an agent's context in a channel: its next message there starts a new session, with
@@ -186,7 +214,8 @@ impl Athen {
         if !self.store.reset(slug, channel)? {
             return Err(format!("@{slug} is working: wait for the end of its turn").into());
         }
-        (self.on_change)();
+        *self.epoch.lock().unwrap() = uuid::Uuid::new_v4().to_string();
+        self.change();
         Ok(())
     }
 
@@ -228,7 +257,7 @@ impl Athen {
             .partition(|t| agents.iter().any(|a| a.slug == *t));
         let id = self.store.post(&channel, &origin, sender, text, &known)?;
         let _ = self.wake.send(());
-        (self.on_change)();
+        self.change();
         let mut said = format!("Message {id} posted in #{channel}.");
         for (what, slugs) in [("Tagged", known), ("No such agent", unknown)] {
             if !slugs.is_empty() {
@@ -242,7 +271,7 @@ impl Athen {
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, SeqCst);
         let _ = self.wake.send(());
-        (self.on_change)();
+        self.change();
     }
 
     pub fn paused(&self) -> bool {
@@ -267,7 +296,7 @@ impl Athen {
     fn dispatch(self: &Arc<Self>) {
         while !self.paused() {
             let Ok(Some((session, messages))) = self.store.claim() else { break };
-            (self.on_change)();
+            self.change();
             let athen = self.clone();
             std::thread::spawn(move || {
                 let result = athen.turn(&session, &messages);
@@ -279,7 +308,7 @@ impl Athen {
                 }
                 let _ = athen.store.finish(&session, result.is_ok());
                 let _ = athen.wake.send(());
-                (athen.on_change)();
+                athen.change();
             });
         }
     }
@@ -297,7 +326,7 @@ impl Athen {
             input: &input,
             folder: &self.folder,
             dir: &self.folder.join(".athen"),
-            url: &self.url,
+            url: &format!("{}/mcp", self.address),
             token: &token,
         };
         let mut child = harness::hidden(&mut harness.command(&turn)?)
@@ -325,7 +354,7 @@ impl Athen {
                 Event::Refused(t) => ("refused", t),
             };
             self.store.add_entry(session, kind, &text)?;
-            (self.on_change)();
+            self.change();
             Ok(())
         });
         let status = self.end(&token);
@@ -354,6 +383,22 @@ impl Athen {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// The user's secret, made once for each project so that a client connects once.
+fn secret(path: &Path) -> Result<String> {
+    if let Ok(secret) = std::fs::read_to_string(path)
+        && secret.len() >= 32
+    {
+        return Ok(secret);
+    }
+    let secret = uuid::Uuid::new_v4().simple().to_string() + &uuid::Uuid::new_v4().simple().to_string();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(path)?, secret.as_bytes())?;
+    Ok(secret)
 }
 
 /// What an agent receives when it wakes up. The first time, its name and prompt come first,
@@ -455,15 +500,15 @@ mod tests {
         assert_eq!(messages[0].text, "two");
         s.set_session(&general, "g").unwrap();
         s.add_entry(&invoices, "text", "hello").unwrap();
-        assert!(s.entries("louis", GENERAL).unwrap().is_empty());
+        assert!(s.entries("louis", GENERAL, 0).unwrap().is_empty());
 
         s.finish(&general, true).unwrap();
         assert_eq!(s.working().unwrap(), [("louis".into(), "invoices".into())]);
         assert!(!s.reset("louis", "invoices").unwrap(), "louis is working there");
         s.finish(&invoices, true).unwrap();
         assert!(s.reset("louis", "invoices").unwrap());
-        assert!(s.entries("louis", "invoices").unwrap().is_empty());
-        assert_eq!(s.messages("invoices").unwrap().len(), 1);
+        assert!(s.entries("louis", "invoices", 0).unwrap().is_empty());
+        assert_eq!(s.messages("invoices", 0).unwrap().len(), 1);
         s.post(GENERAL, GENERAL, USER, "three", &louis()).unwrap();
         assert_eq!(s.claim().unwrap().unwrap().0.id.as_deref(), Some("g"), "the other session goes on");
     }
@@ -471,7 +516,7 @@ mod tests {
     #[test]
     fn agents_open_channels_and_write_in_the_others() {
         let folder = std::env::temp_dir().join(format!("athen-{}", uuid::Uuid::new_v4()));
-        let a = Athen::open(&folder, || {}).unwrap();
+        let a = Athen::open(&folder, 0, &[]).unwrap();
         a.set_paused(true);
         a.store.add_agent(&Agent { slug: "louis".into(), ..Agent::default() }).unwrap();
         assert!(a.post_from(GENERAL, "invoices", "louis", "hi").is_err(), "it does not exist");
@@ -516,5 +561,58 @@ mod tests {
         assert!(
             input(&s, "", &m).starts_with("[Message 7 in #general from @user, who is in #invoices, to you, @louis]")
         );
+    }
+
+    #[test]
+    fn a_client_looks_and_acts_with_the_secret_only() {
+        let folder = std::env::temp_dir().join(format!("athen-{}", uuid::Uuid::new_v4()));
+        let a = Athen::open(&folder, 0, &[("index.html", "text/html", b"page")]).unwrap();
+        a.set_paused(true);
+        a.store.add_agent(&Agent { slug: "louis".into(), ..Agent::default() }).unwrap();
+        let (address, secret) = (a.address.trim_start_matches("http://").to_string(), a.secret.clone());
+        let ask = |path: &str, secret: &str, body: String| {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(&address).unwrap();
+            write!(stream, "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {secret}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+            (head[9..12].to_string(), body.to_string())
+        };
+        let look = |l: &Look| {
+            serde_json::from_str::<View>(&ask("/api/look", &secret, serde_json::to_string(l).unwrap()).1).unwrap()
+        };
+        let act = |x: Action| {
+            serde_json::from_str::<Answer>(&ask("/api/act", &secret, serde_json::to_string(&x).unwrap()).1).unwrap()
+        };
+
+        for bad in ["", "wrong"] {
+            assert_eq!(ask("/api/act", bad, "{}".into()).0, "401");
+        }
+        assert_eq!(ask("/api/act", &secret, "{}".into()).0, "400");
+        assert_eq!(ask("/", "", String::new()), ("200".into(), "page".into()));
+        assert_eq!(ask("/.athen/secret", "", String::new()).0, "404");
+
+        act(Action::Post { channel: GENERAL.into(), text: "one".into() }).unwrap();
+        assert!(act(Action::Post { channel: GENERAL.into(), text: " ".into() }).is_err());
+        let first = look(&Look { channel: GENERAL.into(), ..Look::default() });
+        assert_eq!((first.messages.len(), first.agents.len(), first.paused), (1, 1, true));
+
+        // It waits for something new, and gives only that.
+        let next =
+            Look { channel: GENERAL.into(), epoch: first.epoch, version: first.version, message: 1, ..Look::default() };
+        let b = a.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            b.post(GENERAL, USER, "two").unwrap();
+        });
+        let second = look(&next);
+        assert_eq!(second.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["two"]);
+
+        // After a reset, what it has is worth nothing.
+        act(Action::Reset { agent: "louis".into(), channel: GENERAL.into() }).unwrap();
+        let third = look(&next);
+        assert_ne!(third.epoch, next.epoch);
+        assert_eq!(third.messages.len(), 2);
     }
 }

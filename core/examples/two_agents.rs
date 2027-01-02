@@ -5,7 +5,7 @@ use std::time::Duration;
 
 fn main() -> athen_core::Result<()> {
     let folder = std::env::args().nth(1).ok_or("give a folder")?;
-    let athen = Athen::open(folder.as_ref(), || {})?;
+    let athen = Athen::open(folder.as_ref(), 0, &[])?;
     for (slug, prompt) in [("louis", "You like riddles."), ("marie", "You solve riddles.")] {
         athen.add_agent(&Agent {
             slug: slug.into(),
@@ -13,7 +13,6 @@ fn main() -> athen_core::Result<()> {
             harness: "claude".into(),
             model: "sonnet".into(),
             effort: "low".into(),
-            ..Agent::default()
         })?;
     }
     athen.post(GENERAL, USER, "@louis give @marie a short riddle. When she answers, tell me if she is right.")?;

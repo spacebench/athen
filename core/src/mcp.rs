@@ -1,43 +1,25 @@
-//! The MCP server: three tools, `query`, `post` and `open_channel`, over HTTP on this machine only. Each session
-//! has its own token, so the sender and the channel of a message are known, never declared.
+//! The tools of the agents, in MCP: `query`, `post` and `open_channel`. Each session has its own token, so the sender and the channel of a message are known, never declared.
+use crate::server::{bearer, body, end, header};
 use crate::{Athen, Result};
 use serde_json::{Value, json};
-use std::sync::Arc;
-use tiny_http::{Header, Method, Request, Response, Server};
+use tiny_http::{Method, Request, Response};
 
-pub fn serve(server: Server, athen: Arc<Athen>) {
-    for request in server.incoming_requests() {
-        let athen = athen.clone();
-        std::thread::spawn(move || handle(request, &athen));
-    }
-}
-
-fn handle(mut request: Request, athen: &Athen) {
-    let token = request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Authorization"))
-        .and_then(|h| h.value.as_str().strip_prefix("Bearer "))
-        .unwrap_or_default();
-    let Some((slug, channel)) = athen.session_of(token) else {
-        return drop(request.respond(Response::empty(401)));
-    };
+pub fn handle(mut request: Request, athen: &Athen) {
+    let Some((slug, channel)) = athen.session_of(&bearer(&request)) else { return end(request, 401) };
     if *request.method() != Method::Post {
-        return drop(request.respond(Response::empty(405))); // no server-sent stream
+        return end(request, 405); // no server-sent stream
     }
-    let Ok(call) = serde_json::from_reader::<_, Value>(request.as_reader()) else {
-        return drop(request.respond(Response::empty(400)));
-    };
+    let Some(call) = body::<Value>(&mut request) else { return end(request, 400) };
     if call["id"].is_null() {
-        return drop(request.respond(Response::empty(202))); // a notification: no answer
+        return end(request, 202); // a notification: no answer
     }
     let mut reply = json!({"jsonrpc": "2.0", "id": call["id"]});
     match answer(&call, &slug, &channel, athen) {
         Some(result) => reply["result"] = result,
         None => reply["error"] = json!({"code": -32601, "message": "unknown method or tool"}),
     }
-    let json = Header::from_bytes("Content-Type", "application/json").unwrap();
-    let _ = request.respond(Response::from_string(reply.to_string()).with_header(json));
+    let reply = Response::from_string(reply.to_string());
+    let _ = request.respond(reply.with_header(header("Content-Type", "application/json")));
 }
 
 fn answer(call: &Value, slug: &str, channel: &str, athen: &Athen) -> Option<Value> {
