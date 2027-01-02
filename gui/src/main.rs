@@ -322,7 +322,7 @@ fn channel(s: &State, snap: &Snapshot, k: &Kit, dark: bool) -> El {
             .child(row().gap(8.0).items_center()
                 .child(text(format!("@{}", m.sender)).font(k.ty.ui_medium).color(hue(&m.sender, dark)))
                 .child(text(format!("{} · {time} UTC", m.id)).font(k.ty.small).color(k.c.text_faint)))
-            .child(Markdown::new(m.text.clone()).hard_breaks(true).build(k).w_full()));
+            .child(Markdown::new(m.text.clone()).hard_breaks(true).selectable(true).build(k).w_full()));
     }
 
     let composer = row().w_full().gap(8.0).items_end()
@@ -364,7 +364,7 @@ fn session(s: &State, snap: &Snapshot, slug: &str, k: &Kit, dark: bool) -> El {
 /// One thing in a session: what the agent received and what it posted stand out, its own words
 /// are plain text, and its tools are small.
 fn entry(e: &Entry, unfolded: bool, k: &Kit) -> El {
-    let words = |source: &str| Markdown::new(source).hard_breaks(true).build(k).w_full();
+    let words = |source: &str| Markdown::new(source).hard_breaks(true).selectable(true).build(k).w_full();
     let card = |label: &str, color: Color| col().padding(10.0).gap(4.0).radius(6.0).fill(k.c.layer_03)
         .child(text(label).font(k.ty.small_medium).color(color));
     match e.kind.as_str() {
