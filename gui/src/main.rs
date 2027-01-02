@@ -366,7 +366,7 @@ fn start(s: &State, k: &Kit) -> El {
         .child(
             TextInput::new(&s.password)
                 .label("Password")
-                .placeholder("Password, from \"athen serve\"")
+                .placeholder("Password, from \"athen password\"")
                 .secure()
                 .width(Some(320.0))
                 .on_edit(|s: &mut State| &mut s.password)
