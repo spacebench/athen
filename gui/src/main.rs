@@ -1,12 +1,12 @@
-//! The window: the channels and the agents on the left, a channel's messages in the middle, and
+//! The window: the agents and the channels on the left, a channel's messages in the middle, and
 //! on the right the private session, in that channel, of the agent that is selected. It only calls `athen_core::Athen`.
 //!
 //! It starts by asking for a project folder; `athen folder` opens that one directly.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use athen_core::{Agent, Athen, Entry, GENERAL, Message, Result, USER, channel_name, harness};
-use rune::{App, AppHandle, AppSpec, Color, Cx, El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text};
-use rune_kit::{Button, ButtonVariant, Dialog, Field, Kit, Markdown, Select, SelectAppearance, SelectState, TextArea, TextInput};
+use rune::{App, AppHandle, AppSpec, Color, Cx, El, FileDialogOptions, PopupMenuRequest, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text};
+use rune_kit::{Button, ButtonVariant, Dialog, Field, Kit, Markdown, Menu, Select, SelectAppearance, SelectState, TextArea, TextInput};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
@@ -115,6 +115,8 @@ struct State {
     /// The channel being named.
     new_channel: TextEdit,
     notice: String,
+    /// The right-click menu (Copy, Paste...), where the system does not draw it: on Linux.
+    menu: Option<PopupMenuRequest>,
     form: Option<Form>,
     /// The form's menus: harness, model, effort.
     menus: [SelectState; 3],
@@ -232,6 +234,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(form) = &s.form {
         form_dialog(s, form, k, &mut layer);
     }
+    if let Some(menu) = &s.menu {
+        Menu::from_popup_menu("menu", menu, |s: &mut State, picked, tx: &mut Tx| {
+            s.menu = None;
+            tx.resolve_popup_menu(picked);
+        }).build(k, &mut layer);
+    }
     rune_kit::root(body, layer)
 }
 
@@ -262,7 +270,7 @@ fn sidebar(s: &State, project: &Project, k: &Kit, dark: bool) -> El {
     let line = |name: El, on: bool| row().w_full().gap(8.0).items_center()
         .child(name.font(k.ty.ui_medium).grow(1.0).truncate()).child(dot(on));
 
-    let mut channels = col().key("channels").w_full().shrink().min_h(32.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
+    let mut channels = col().key("channels").w_full().grow(1.0).min_h(200.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
     for c in &snap.channels {
         let (name, on) = (c.clone(), *c == snap.place.channel);
         channels = channels.child(item(format!("channel-{c}"), on).label(format!("Channel {c}"))
@@ -273,7 +281,7 @@ fn sidebar(s: &State, project: &Project, k: &Kit, dark: bool) -> El {
         .on_edit(|s: &mut State| &mut s.new_channel)
         .on_submit(|s: &mut State, _: &mut Tx| s.add_channel()).build(k).key("new-channel");
 
-    let mut agents = col().key("agents").w_full().grow(1.0).min_h(200.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
+    let mut agents = col().key("agents").w_full().shrink().min_h(48.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
     for a in &snap.agents {
         let (slug, on) = (a.slug.clone(), snap.place.agent.as_ref() == Some(&a.slug));
         let about = format!("{} · {} · {}", a.harness, a.model, a.effort);
@@ -284,13 +292,13 @@ fn sidebar(s: &State, project: &Project, k: &Kit, dark: bool) -> El {
     }
     col().w(220.0).h_full().padding(12.0).gap(10.0).fill(k.c.layer_01)
         .child(text(project.name.clone()).font(k.ty.body_medium).color(k.c.text_base).px(8.0).truncate())
-        .child(title("Channels"))
-        .child(channels)
-        .child(new)
-        .child(title("Agents").pt(8.0))
+        .child(title("Agents"))
         .child(agents)
         .child(Button::new("Add an agent").variant(ButtonVariant::Neutral)
             .on_press(|s: &mut State| s.form = Some(Form::new(harness::HARNESSES[0]))).build(k).key("add-agent"))
+        .child(title("Channels").pt(8.0))
+        .child(channels)
+        .child(new)
 }
 
 fn channel(s: &State, snap: &Snapshot, k: &Kit, dark: bool) -> El {
@@ -471,6 +479,7 @@ fn main() {
             new_channel: TextEdit::new(""),
             draft: TextEdit::new(""),
             notice: String::new(),
+            menu: None,
             form: None,
             menus: Default::default(),
         };
@@ -479,6 +488,7 @@ fn main() {
         }
         state
     })
+    .on_popup_menu(|s, menu, _| s.menu = Some(menu))
     .on_quit(|s, _| if let Some(p) = &s.project { p.athen.close() })
     .run();
 }
