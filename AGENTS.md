@@ -14,7 +14,7 @@ An MCP tool does what its arguments say: no default that depends on the context.
 
 Try things with real Claude agents, in an empty folder with made-up data. Use Antigravity and Vibe only to test their own harness.
 
-The window is a client: it only uses the API, even for a folder of the computer. Opening a folder must stay one click, with no server or key to think about.
+An interface always runs next to its server, on the same machine, and never asks for a key: the window does not connect to another machine. It only uses the API. The address and the key can be looked up, for other programs, and are never the user's concern.
 
 Security is a priority: read the "Security" part of the README before changing `keys.rs`, `server.rs` or `link.rs`, keep the tests that attack them, and never write a key in a log, an error or the database. Run `cargo audit` when dependencies change.
 

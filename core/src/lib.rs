@@ -12,7 +12,6 @@ mod store;
 pub use athen_api::*;
 use harness::{Event, Turn};
 use keys::Keys;
-pub use keys::{make_private_folder, write_private};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;

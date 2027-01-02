@@ -1,47 +1,19 @@
-//! The connection to a server, in this program or elsewhere: see `athen_api`.
+//! The connection of the window to the server that is in this program: see `athen_api`.
 use crate::State;
 use athen_api::{Action, Answer, Look, View};
 use rune::AppHandle;
 use serde::{Serialize, de::DeserializeOwned};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
-pub const REFUSED: &str = "wrong API key";
-
 #[derive(Clone)]
 pub struct Link {
-    address: String,
-    key: String,
+    pub address: String,
+    pub key: String,
 }
 
 impl Link {
-    pub fn new(address: &str, key: &str) -> Result<Self, String> {
-        let address = address.trim().trim_end_matches('/');
-        let http = if address.contains("://") { "" } else { "http://" };
-        let link = Self { address: format!("{http}{address}"), key: key.trim().into() };
-        check(&link.address)?;
-        Ok(link)
-    }
-
-    /// Remember this server and its key for the next start, in a file that only this user can read.
-    pub fn remember(&self) -> Result<(), String> {
-        self.write(&saved().ok_or("this computer has no folder for it")?)
-    }
-
-    fn write(&self, file: &Path) -> Result<(), String> {
-        let text = format!("{}\n{}\n", self.address, self.key);
-        athen_core::make_private_folder(file.parent().unwrap_or(file))
-            .and_then(|()| athen_core::write_private(file, &text))
-            .map_err(|e| e.to_string())
-    }
-
-    /// The address and the key of the server used last, if there is one.
-    pub fn remembered() -> Option<(String, String)> {
-        read(&saved()?)
-    }
-
     fn call<Q: Serialize, A: DeserializeOwned>(&self, path: &str, question: &Q) -> Result<A, String> {
         let question = serde_json::to_string(question).map_err(|e| e.to_string())?;
         let answer = post(&format!("{}/api/{path}", self.address), &self.key, question)?;
@@ -97,24 +69,11 @@ impl Link {
     }
 }
 
-/// The key must not cross a network in clear.
-fn check(address: &str) -> Result<(), String> {
-    let uri: ureq::http::Uri = address.parse().map_err(|_| "this is not an address")?;
-    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
-    let here = host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    match uri.scheme_str() {
-        Some("https") => Ok(()),
-        Some("http") if here => Ok(()),
-        Some("http") => Err("the key would cross the network in clear: use https, or SSH".into()),
-        _ => Err("this is not an address".into()),
-    }
-}
-
 fn post(url: &str, key: &str, body: String) -> Result<String, String> {
     let request = ureq::post(url)
         .config()
         .http_status_as_error(false)
-        .max_redirects(0) // the key is for this server only
+        .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(60)))
         .build()
         .header("Authorization", format!("Bearer {key}"))
@@ -122,67 +81,6 @@ fn post(url: &str, key: &str, body: String) -> Result<String, String> {
     let mut answer = request.send(body).map_err(|e| e.to_string())?;
     match answer.status().as_u16() {
         200 => answer.body_mut().with_config().limit(1 << 30).read_to_string().map_err(|e| e.to_string()),
-        401 => Err(REFUSED.into()),
-        429 => Err("too many wrong keys at once, try again".into()),
         code => Err(format!("the server answers {code}")),
-    }
-}
-
-/// Where the last server is remembered.
-fn saved() -> Option<PathBuf> {
-    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let settings = if cfg!(windows) {
-        var("APPDATA")
-    } else {
-        var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))
-    };
-    Some(settings?.join("athen").join("server"))
-}
-
-fn read(file: &Path) -> Option<(String, String)> {
-    let text = std::fs::read_to_string(file).ok()?;
-    let (address, key) = text.trim_end().split_once('\n')?;
-    Some((address.into(), key.into()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Link, read};
-
-    #[test]
-    fn a_server_is_remembered() {
-        let folder = std::env::temp_dir().join(format!("athen-saved-{}", std::process::id()));
-        let file = folder.join("athen").join("server");
-        assert_eq!(read(&file), None);
-        for key in ["first", "second"] {
-            Link::new("https://a.example/", key).unwrap().write(&file).unwrap();
-            assert_eq!(read(&file), Some(("https://a.example".into(), key.into())));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        std::fs::remove_dir_all(folder).unwrap();
-    }
-
-    #[test]
-    fn the_key_never_crosses_a_network_in_clear() {
-        for good in
-            ["http://127.0.0.1:4242/", "127.0.0.1:4242", "localhost:1", "http://[::1]:4242", "https://a.example"]
-        {
-            assert!(Link::new(good, "x").is_ok(), "{good}");
-        }
-        for bad in [
-            "http://a.example",
-            "a.example",
-            "http://10.0.0.1",
-            "http://127.0.0.1@a.example",
-            "http://localhost.a.example",
-            "ftp://127.0.0.1",
-            "",
-        ] {
-            assert!(Link::new(bad, "x").is_err(), "{bad}");
-        }
     }
 }

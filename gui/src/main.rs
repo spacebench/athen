@@ -3,7 +3,7 @@
 //!
 //! It is a client: it only talks to a server, with `link`.
 //!
-//! - `athen` asks for a project folder, or for a server to connect to;
+//! - `athen` asks for a project folder;
 //! - `athen folder` opens that one: the server is then in this program, and ends with it;
 //! - `athen serve folder [port]` is only the server, and `athen key folder` makes its key.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -23,7 +23,7 @@ use rune_kit::{
 use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::AtomicU64;
 
 /// What tools receive and answer can be long: the session shows the first lines, then on
 /// demand this many characters.
@@ -50,7 +50,7 @@ impl Shown {
     }
 }
 
-/// The server it is connected to.
+/// The project that is open, and the connection to its server.
 struct Project {
     link: Link,
     turn: Arc<AtomicU64>,
@@ -65,10 +65,8 @@ struct State {
     close: Option<Box<dyn Fn()>>,
     /// Why the server does not answer any more.
     lost: Option<String>,
-    /// The server to connect to, asked only to who wants one.
-    elsewhere: bool,
-    address: TextEdit,
-    key: TextEdit,
+    /// The panel with the address and the key of the server.
+    server: bool,
     /// Its command was just copied.
     copied: bool,
     /// The long tool entries shown in full.
@@ -123,24 +121,6 @@ impl State {
         let project = Project { link, turn: Arc::default(), shown: None };
         project.link.follow(&self.handle, &project.turn, Look { channel: GENERAL.into(), ..Look::default() });
         self.project = Some(project);
-        self.notice = "Connecting...".into();
-    }
-
-    fn connect_from_form(&mut self) {
-        match Link::new(&self.address.text, &self.key.text) {
-            Ok(link) => self.connect(link),
-            Err(e) => self.notice = format!("Cannot connect: {e}."),
-        }
-    }
-
-    /// Leave the server. It is still remembered.
-    fn disconnect(&mut self) {
-        if let Some(project) = self.project.take() {
-            project.turn.fetch_add(1, SeqCst);
-        }
-        self.lost = None;
-        self.form = None;
-        self.notice.clear();
     }
 
     /// The server said something: all there is, or only what is new.
@@ -148,11 +128,6 @@ impl State {
         let Some(project) = &mut self.project else { return };
         if self.lost.take().is_some() || project.shown.is_none() {
             self.notice.clear();
-            if self.close.is_none()
-                && let Err(e) = project.link.remember()
-            {
-                self.notice = format!("Connected, but this server will not be remembered: {e}.");
-            }
         }
         if let (false, Some(had)) = (whole, project.shown.take()) {
             view.messages.splice(0..0, had.view.messages);
@@ -163,16 +138,6 @@ impl State {
 
     /// The server did not answer. Says if there is something to show.
     fn lose(&mut self, why: String) -> bool {
-        if why == link::REFUSED {
-            self.disconnect(); // or changed since: asking again and again would not help
-            self.notice = "Cannot connect: wrong API key.".into();
-            return true;
-        }
-        if let Some(project) = self.project.take_if(|p| p.shown.is_none()) {
-            project.turn.fetch_add(1, SeqCst); // not connected yet: stop, and back to the first screen
-            self.notice = format!("Cannot connect: {why}.");
-            return true;
-        }
         let why = Some(format!("Connection lost, trying again: {why}"));
         std::mem::replace(&mut self.lost, why.clone()) != why
     }
@@ -315,6 +280,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(form) = &s.form {
         form_dialog(s, form, k, dark, &mut layer);
     }
+    if let (true, Some(project)) = (s.server, &s.project) {
+        server_dialog(&project.link, k, &mut layer);
+    }
     if let Some(menu) = &s.menu {
         // Its point is in the window, but it is placed in the root, which is lower when Rune
         // draws the title bar (on GNOME): without this, the menu opens away from the pointer.
@@ -330,58 +298,25 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     rune_kit::root(body, layer)
 }
 
-/// The first screen: open a folder, or connect to a server.
+/// The first screen: open a folder.
 fn start(s: &State, k: &Kit) -> El {
     let note = |words: &str| text(words).font(k.ty.ui).color(k.c.text_muted);
-    let screen = col()
+    col()
         .w_full()
         .h_full()
         .center()
         .gap(14.0)
         .fill(k.c.page)
-        .child(text("Athen").font(rune::TextStyle::new(28.0, 560.0).lh(36.0)).color(k.c.text_base));
-    let screen = screen.child(note("Choose the folder your agents will work in, or create a new one.")).child(
-        Button::new("Open a folder")
-            .variant(ButtonVariant::Contrast)
-            .on_press(server::choose_folder)
-            .build(k)
-            .key("open"),
-    );
-    let screen = if s.elsewhere {
-        screen
-            .child(note("Or connect to your server:").mt(24.0))
-            .child(
-                TextInput::new(&s.address)
-                    .label("Address")
-                    .placeholder("Address, such as https://my-server.example")
-                    .width(Some(320.0))
-                    .on_edit(|s: &mut State| &mut s.address)
-                    .on_submit(|s: &mut State, _: &mut Tx| s.connect_from_form())
-                    .build(k)
-                    .key("address"),
-            )
-            .child(
-                TextInput::new(&s.key)
-                    .label("API key")
-                    .placeholder("API key, given by \"athen serve\"")
-                    .secure()
-                    .width(Some(320.0))
-                    .on_edit(|s: &mut State| &mut s.key)
-                    .on_submit(|s: &mut State, _: &mut Tx| s.connect_from_form())
-                    .build(k)
-                    .key("key"),
-            )
-            .child(Button::new("Connect").on_press(|s: &mut State| s.connect_from_form()).build(k).key("connect"))
-    } else {
-        screen.child(
-            Button::new("Connect to a server")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut State| s.elsewhere = true)
+        .child(text("Athen").font(rune::TextStyle::new(28.0, 560.0).lh(36.0)).color(k.c.text_base))
+        .child(note("Choose the folder your agents will work in, or create a new one."))
+        .child(
+            Button::new("Open a folder")
+                .variant(ButtonVariant::Contrast)
+                .on_press(server::choose_folder)
                 .build(k)
-                .key("elsewhere"),
+                .key("open"),
         )
-    };
-    screen.child(note(&s.notice).max_w(600.0).wrap())
+        .child(note(s.lost.as_deref().unwrap_or(&s.notice)).max_w(600.0).wrap())
 }
 
 /// What prevents the agents from running, with the command to paste.
@@ -495,13 +430,13 @@ fn sidebar(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
                 .child(
                     text(snap.project.clone()).font(k.ty.body_medium).color(k.c.text_base).px(8.0).grow(1.0).truncate(),
                 )
-                .children(s.close.is_none().then(|| {
-                    Button::new("Disconnect")
+                .child(
+                    Button::new("Server")
                         .variant(ButtonVariant::GhostMuted)
-                        .on_press(|s: &mut State| s.disconnect())
+                        .on_press(|s: &mut State| s.server = true)
                         .build(k)
-                        .key("disconnect")
-                })),
+                        .key("server"),
+                ),
         )
         .child(title("Agents"))
         .child(agents)
@@ -738,6 +673,34 @@ fn long(id: i64, source: &str, unfolded: bool, k: &Kit) -> El {
     all
 }
 
+fn server_dialog(link: &Link, k: &Kit, layer: &mut Vec<El>) {
+    let line = |label: &str, value: &str| {
+        let copied = value.to_string();
+        let value = text(value).font(k.ty.mono).color(k.c.text_base).grow(1.0).truncate();
+        let copy = Button::new("Copy").on_press(move |_: &mut State, tx: &mut Tx| tx.copy(copied.as_str()));
+        let control =
+            row().w_full().gap(12.0).items_center().child(value).child(copy.build(k).key(format!("copy-{label}")));
+        Field::new().label(label).control(control).build(k)
+    };
+    let note = "Only for another program that wants to use this project. You do not need them here. \
+        They work on this computer, until you close Athen.";
+    Dialog::new("server-panel", "Server")
+        .open(true)
+        .width(520.0)
+        .fit()
+        .body_padded(true)
+        .on_close(|s: &mut State| s.server = false)
+        .child(
+            col()
+                .w_full()
+                .gap(16.0)
+                .child(text(note).font(k.ty.ui).color(k.c.text_muted).w_full().wrap())
+                .child(line("Address", &link.address))
+                .child(line("API key", &link.key)),
+        )
+        .build(k, layer);
+}
+
 fn form_dialog(s: &State, form: &Form, k: &Kit, dark: bool, layer: &mut Vec<El>) {
     // The menus open above the dialog, so they are added to the layer after it.
     let mut menus = vec![];
@@ -845,17 +808,12 @@ fn main() {
     });
     let handle = app.handle();
     app.init(move || {
-        let last = Link::remembered();
-        let elsewhere = last.is_some();
-        let (address, key) = last.unwrap_or_default();
         let mut state = State {
             handle,
             project: None,
             close: None,
             lost: None,
-            elsewhere,
-            address: TextEdit::new(address),
-            key: TextEdit::new(key),
+            server: false,
             copied: false,
             unfolded: HashSet::new(),
             resetting: None,

@@ -21,29 +21,28 @@ Choose a folder, or create one: it becomes the project, and its database is crea
 
 Ready-made programs are in the [releases](https://github.com/spacebench/athen/releases): they only need one of the three agent programs. Pushing a tag such as `v0.1.0` builds and publishes one (`RELEASE.md` holds its notes). To build the program yourself, as `target/release/athen`, run `cargo build --release -p athen-gui`.
 
-## On a server
+## The server
 
-You do not need this on your computer: open a folder, and there is no server or key to think about. To keep a team running on another machine, such as a VPS, run Athen there without its window:
+Athen is a server, and its interface always runs next to it, on the same machine. When you open a folder, the window starts the server and talks to it: there is nothing to configure, and no key to enter.
+
+Another program can use the project too, through the API. "Server", next to the name of the project, shows the address and the key for it. They work on this computer, and change each time Athen starts.
+
+The server can also run without the window:
 
 ```bash
 athen serve path/to/a/project/folder
 ```
 
-The first time, it shows an API key. In the Athen of your computer, choose "Connect to a server", and give the address and the key. They are remembered for the next time. Disconnecting, or closing the window, stops nothing on the server.
-
-- Lost the key? `athen key path/to/a/project/folder` makes a new one, and the old one stops working at once.
-- Started as a service, where nobody reads the screen, Athen asks you to make the key first with that command.
-- The server only listens to its own machine, so the public IP of a VPS is not enough. Put [Tailscale](https://tailscale.com) before it (`tailscale serve 4242`, then use the `https://` address it gives), another HTTPS proxy, or an SSH tunnel (`ssh -N -L 4242:127.0.0.1:4242 you@your-server`, then use `http://127.0.0.1:4242`).
+It uses the port 4242, and a key that stays the same: it is shown the first time, and `athen key path/to/a/project/folder` makes a new one, which ends the old one at once. It has no interface yet: only the API.
 
 ## Security
 
-- **The API key** has 256 random bits and is sent in the `Authorization` header. The project only keeps its hash. The window on your computer has its own key, made at each start, kept in memory, and never shown.
-- **The key of a server you connect to** is remembered on your computer, in a file that only your user can read: `~/.config/athen/server`, or `%APPDATA%\athen\server` on Windows. It is not encrypted. Delete the file to forget the server.
+- **The API key** has 256 random bits and is sent in the `Authorization` header. The key of the window is made at each start and only kept in memory. For the key of `athen serve`, the project only keeps its hash.
 - **Each turn of an agent has its own key**, which says who it is and in which channel, and ends with the turn.
-- **The server** refuses the requests of other web sites and answers one wrong key a second. The window refuses to send a key over a network without encryption.
+- **The server** refuses the requests of other web sites and answers one wrong key a second. It only listens to its own machine.
 - **The files** in `.athen/` can only be read by your user of the computer, and are kept out of Git.
 
-What Athen does not protect: agents run as you. They have a shell, and can do what your user can on that machine, such as reading the remembered key of a server. For real isolation, give Athen its own machine or its own user.
+What Athen does not protect: agents run as you. They have a shell, and can do what your user can on that machine. For real isolation, give Athen its own machine or its own user.
 
 ## Channels opened by agents
 

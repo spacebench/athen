@@ -32,7 +32,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
 /// one no longer does. It is shown here only, never in what the server writes.
 pub fn key(args: &[String]) -> Result<(), String> {
     let folder = args.first().ok_or("usage: athen key folder")?;
-    eprintln!("The API key of this project, to paste once in the Athen of your computer:");
+    eprintln!("The API key of this project, for the programs that use its server:");
     println!("{}", Athen::new_api_key(Path::new(folder)).map_err(|e| e.to_string())?);
     eprintln!("Athen cannot show it again. If you lose it, \"athen key {folder}\" makes a new one.");
     Ok(())
@@ -52,8 +52,8 @@ impl State {
         match Athen::open(folder, 0) {
             Ok(athen) => {
                 athen.check_programs();
-                let link = Link::new(athen.address(), athen.window_key()).expect("the server is here");
-                self.close = Some(Box::new(move || athen.close())); // also says that there is nothing to remember
+                let link = Link { address: athen.address().into(), key: athen.window_key().into() };
+                self.close = Some(Box::new(move || athen.close()));
                 self.connect(link);
             }
             Err(e) => self.notice = format!("Cannot open {}: {e}", folder.display()),
