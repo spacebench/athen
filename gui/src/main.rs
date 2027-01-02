@@ -235,10 +235,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         form_dialog(s, form, k, dark, &mut layer);
     }
     if let Some(menu) = &s.menu {
+        // Its point is in the window, but it is placed in the root, which is lower when Rune
+        // draws the title bar (on GNOME): without this, the menu opens away from the pointer.
+        let [x, y] = cx.layout_with("kit-root", |[x, y, ..]| [x, y]).unwrap_or_default();
         Menu::from_popup_menu("menu", menu, |s: &mut State, picked, tx: &mut Tx| {
             s.menu = None;
             tx.resolve_popup_menu(picked);
-        }).surface_fill(raised(dark)).build(k, &mut layer);
+        }).at(menu.point().x - x, menu.point().y - y).surface_fill(raised(dark)).build(k, &mut layer);
     }
     rune_kit::root(body, layer)
 }
