@@ -3,10 +3,9 @@
 //!
 //! It is a client: it only talks to a server, with `link`. The same code is the web page.
 //!
-//! - `athen` asks for a project folder, or for the link of a server;
+//! - `athen` asks for a project folder, or for a server to connect to;
 //! - `athen folder` opens that one: the server is then in this program, and ends with it;
-//! - `athen http://127.0.0.1:4242/#...` connects to a server;
-//! - `athen serve folder [port]` is only the server.
+//! - `athen serve folder [port]` is only the server, and `athen password folder` makes its password.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod link;
@@ -31,6 +30,9 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 /// demand this many characters.
 const LINES: usize = 3;
 const SHOWN: usize = 20_000;
+
+/// In a browser, the server is the one that gave the page.
+const WEB: bool = cfg!(target_arch = "wasm32");
 
 /// What the window shows: a channel, perhaps an agent's session in it, and what the server said.
 struct Shown {
@@ -67,8 +69,9 @@ struct State {
     close: Option<Box<dyn Fn()>>,
     /// Why the server does not answer any more.
     lost: Option<String>,
-    /// The link of a server being pasted.
+    /// The server to connect to.
     address: TextEdit,
+    password: TextEdit,
     /// Its command was just copied.
     copied: bool,
     /// The long tool entries shown in full.
@@ -126,15 +129,22 @@ impl State {
         self.notice = "Connecting...".into();
     }
 
-    fn connect_to_address(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        let link = Link::parse(&self.address.text);
-        #[cfg(target_arch = "wasm32")]
-        let link = Link::for_page(&self.address.text);
-        match link {
-            Some(link) => self.connect(link),
-            None => self.notice = "This is not the link that \"athen serve\" gives.".into(),
+    fn connect_from_form(&mut self) {
+        match Link::new(&self.address.text, &self.password.text) {
+            Ok(link) => self.connect(link),
+            Err(e) => self.notice = format!("Cannot connect: {e}."),
         }
+    }
+
+    /// Leave the server, and forget its password.
+    fn disconnect(&mut self) {
+        if let Some(project) = self.project.take() {
+            project.link.forget();
+            project.turn.fetch_add(1, SeqCst);
+        }
+        self.lost = None;
+        self.form = None;
+        self.notice.clear();
     }
 
     /// The server said something: all there is, or only what is new.
@@ -142,6 +152,8 @@ impl State {
         let Some(project) = &mut self.project else { return };
         if self.lost.take().is_some() || project.shown.is_none() {
             self.notice.clear();
+            self.password = TextEdit::new(""); // it is no longer needed here
+            project.link.keep();
         }
         if let (false, Some(had)) = (whole, project.shown.take()) {
             view.messages.splice(0..0, had.view.messages);
@@ -152,6 +164,11 @@ impl State {
 
     /// The server did not answer. Says if there is something to show.
     fn lose(&mut self, why: String) -> bool {
+        if why == link::REFUSED {
+            self.disconnect(); // or changed since: asking again and again would not help
+            self.notice = "Cannot connect: wrong password.".into();
+            return true;
+        }
         if let Some(project) = self.project.take_if(|p| p.shown.is_none()) {
             project.turn.fetch_add(1, SeqCst); // not connected yet: stop, and back to the first screen
             self.notice = format!("Cannot connect: {why}.");
@@ -336,26 +353,28 @@ fn start(s: &State, k: &Kit) -> El {
         )
         .child(note("Or connect to a server:").mt(24.0));
     screen
+        .children((!WEB).then(|| {
+            TextInput::new(&s.address)
+                .label("Address")
+                .placeholder("Address")
+                .width(Some(320.0))
+                .on_edit(|s: &mut State| &mut s.address)
+                .on_submit(|s: &mut State, _: &mut Tx| s.connect_from_form())
+                .build(k)
+                .key("address")
+        }))
         .child(
-            row()
-                .w(420.0)
-                .gap(8.0)
-                .items_center()
-                .child(
-                    el().grow(1.0).child(
-                        TextInput::new(&s.address)
-                            .label("Link")
-                            .placeholder("The link that \"athen serve\" gives")
-                            .width(None)
-                            .on_edit(|s: &mut State| &mut s.address)
-                            .on_submit(|s: &mut State, _: &mut Tx| s.connect_to_address())
-                            .build(k)
-                            .key("address")
-                            .w_full(),
-                    ),
-                )
-                .child(Button::new("Connect").on_press(|s: &mut State| s.connect_to_address()).build(k).key("connect")),
+            TextInput::new(&s.password)
+                .label("Password")
+                .placeholder("Password, from \"athen serve\"")
+                .secure()
+                .width(Some(320.0))
+                .on_edit(|s: &mut State| &mut s.password)
+                .on_submit(|s: &mut State, _: &mut Tx| s.connect_from_form())
+                .build(k)
+                .key("password"),
         )
+        .child(Button::new("Connect").on_press(|s: &mut State| s.connect_from_form()).build(k).key("connect"))
         .child(note(&s.notice).max_w(600.0).wrap())
 }
 
@@ -463,7 +482,21 @@ fn sidebar(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
         .padding(12.0)
         .gap(10.0)
         .fill(k.c.layer_01)
-        .child(text(snap.project.clone()).font(k.ty.body_medium).color(k.c.text_base).px(8.0).truncate())
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(
+                    text(snap.project.clone()).font(k.ty.body_medium).color(k.c.text_base).px(8.0).grow(1.0).truncate(),
+                )
+                .children(s.close.is_none().then(|| {
+                    Button::new("Disconnect")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| s.disconnect())
+                        .build(k)
+                        .key("disconnect")
+                })),
+        )
         .child(title("Agents"))
         .child(agents)
         .child(
@@ -790,12 +823,16 @@ fn main() {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let args: Vec<_> = std::env::args().skip(1).collect();
-        if args.first().is_some_and(|a| a == "serve") {
-            if let Err(e) = server::serve(&args[1..]) {
+        let done = match args.first().map(String::as_str) {
+            Some("serve") => Some(server::serve(&args[1..])),
+            Some("password") => Some(server::password(&args[1..])),
+            _ => None,
+        };
+        if let Some(done) = done {
+            return done.unwrap_or_else(|e| {
                 eprintln!("{e}");
                 std::process::exit(1);
-            }
-            return;
+            });
         }
     }
     let app = App::new(AppSpec::<State> {
@@ -810,7 +847,8 @@ fn main() {
             project: None,
             close: None,
             lost: None,
-            address: TextEdit::new(""),
+            address: TextEdit::new(if WEB { "" } else { "http://127.0.0.1:4242" }),
+            password: TextEdit::new(""),
             copied: false,
             unfolded: HashSet::new(),
             resetting: None,
@@ -823,11 +861,12 @@ fn main() {
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(place) = rune::extra_args().first() {
-            state.open_or_connect(place);
+            state.open(std::path::Path::new(place));
         }
         #[cfg(target_arch = "wasm32")]
-        if let Some(link) = Link::of_page() {
-            state.connect(link);
+        if !link::kept().is_empty() {
+            state.password = TextEdit::new(link::kept());
+            state.connect_from_form();
         }
         state
     })

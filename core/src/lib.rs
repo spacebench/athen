@@ -4,19 +4,21 @@
 //! the API in `athen_api`.
 mod acp;
 pub mod harness;
+mod keys;
 mod mcp;
 mod server;
 mod store;
 
 pub use athen_api::*;
 use harness::{Event, Turn};
+use keys::Keys;
 pub use server::File as PageFile;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -42,12 +44,10 @@ pub struct Athen {
     folder: PathBuf,
     /// The address of the server.
     address: String,
-    /// The user's secret: it gives every right in the project.
-    secret: String,
-    tokens: Mutex<HashMap<String, (String, String)>>, // token -> agent, channel
+    keys: Keys,
     paused: AtomicBool,
     closed: AtomicBool,
-    running: Mutex<HashMap<String, Child>>, // by token
+    running: Mutex<HashMap<String, Child>>, // by the key of the turn
     wake: Sender<()>,
     programs: Mutex<Vec<Program>>,
     /// Changes each time something does, for the clients that wait for it.
@@ -64,10 +64,16 @@ impl Athen {
     pub fn open(folder: &Path, port: u16, page: &'static [PageFile]) -> Result<Arc<Self>> {
         let folder = std::path::absolute(folder)?;
         let dir = folder.join(".athen");
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join(".gitignore"), "*\n")?; // the sessions and the secret are not for Git
+        keys::make_private_folder(&dir)?;
+        std::fs::write(dir.join(".gitignore"), "*\n")?; // the sessions and the password are not for Git
         let lock = File::create(dir.join("lock"))?;
         lock.try_lock().map_err(|_| "this project is already open in another window")?;
+
+        for file in std::fs::read_dir(&dir)?.flatten() {
+            if file.file_name().to_string_lossy().ends_with(".mcp.json") {
+                std::fs::remove_file(file.path())?; // left by an interrupted turn
+            }
+        }
 
         let store = Box::new(Sqlite::open(&dir.join("athen.db"))?);
         let server =
@@ -81,13 +87,12 @@ impl Athen {
             folder,
             wake,
             address: format!("http://{}", server.server_addr()),
-            secret: secret(&dir.join("secret"))?,
-            tokens: Mutex::default(),
+            keys: Keys::open(&dir)?,
             running: Mutex::default(),
             programs: Mutex::default(),
             version: Mutex::new(1),
             changed: Condvar::new(),
-            epoch: Mutex::new(uuid::Uuid::new_v4().to_string()),
+            epoch: Mutex::new(new_epoch()),
             _lock: lock,
         });
         let a = athen.clone();
@@ -97,13 +102,29 @@ impl Athen {
         Ok(athen)
     }
 
-    /// Where a client connects, with the user's secret: `http://127.0.0.1:4242/#...`.
-    pub fn link(&self) -> String {
-        format!("{}/#{}", self.address, self.secret)
+    /// Where a client connects.
+    pub fn address(&self) -> &str {
+        &self.address
     }
 
-    fn is_user(&self, secret: &str) -> bool {
-        secret == self.secret
+    /// The password of the window that is in this program, for as long as it runs.
+    pub fn window_key(&self) -> &str {
+        self.keys.window()
+    }
+
+    pub fn has_password(&self) -> bool {
+        self.keys.has_password()
+    }
+
+    /// Make a new password for the project of a folder, whether its server is running or not. The old one
+    /// no longer works, and this one cannot be read again.
+    pub fn new_password(folder: &Path) -> Result<String> {
+        let dir = folder.join(".athen");
+        if !folder.is_dir() {
+            return Err(format!("there is no folder {}", folder.display()).into());
+        }
+        keys::make_private_folder(&dir)?;
+        keys::new_password(&dir)
     }
 
     fn change(&self) {
@@ -216,7 +237,7 @@ impl Athen {
         if !self.store.reset(slug, channel)? {
             return Err(format!("@{slug} is working: wait for the end of its turn").into());
         }
-        *self.epoch.lock().unwrap() = uuid::Uuid::new_v4().to_string();
+        *self.epoch.lock().unwrap() = new_epoch();
         self.change();
         Ok(())
     }
@@ -289,10 +310,6 @@ impl Athen {
         }
     }
 
-    fn session_of(&self, token: &str) -> Option<(String, String)> {
-        self.tokens.lock().unwrap().get(token).cloned()
-    }
-
     /// Start a turn for each session that has messages waiting and is free. Only the dispatcher
     /// thread calls it, each time something may have changed.
     fn dispatch(self: &Arc<Self>) {
@@ -321,15 +338,19 @@ impl Athen {
         let input = input(session, harness.note(), messages);
         self.store.add_entry(session, "input", &input)?;
 
-        let token = uuid::Uuid::new_v4().to_string();
-        self.tokens.lock().unwrap().insert(token.clone(), (session.agent.slug.clone(), session.channel.clone()));
+        let (agent, channel) = (&session.agent.slug, &session.channel);
+        let pass = Pass {
+            keys: &self.keys,
+            key: self.keys.start_turn(agent, channel)?,
+            config: self.folder.join(".athen").join(format!("{agent}.{channel}.mcp.json")),
+        };
         let turn = Turn {
             session,
             input: &input,
             folder: &self.folder,
-            dir: &self.folder.join(".athen"),
+            config: &pass.config,
             url: &format!("{}/mcp", self.address),
-            token: &token,
+            token: &pass.key,
         };
         let mut child = harness::hidden(&mut harness.command(&turn)?)
             .current_dir(&self.folder)
@@ -340,7 +361,7 @@ impl Athen {
             .map_err(|e| format!("cannot start {}: {e}", harness.name()))?;
         let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let mut stderr = child.stderr.take().unwrap();
-        self.running.lock().unwrap().insert(token.clone(), child);
+        self.running.lock().unwrap().insert(pass.key.clone(), child);
         let errors = std::thread::spawn(move || {
             let mut bytes = vec![];
             let _ = stderr.read_to_end(&mut bytes);
@@ -369,8 +390,8 @@ impl Athen {
             self.change();
             Ok(())
         });
-        let status = self.end(&token);
-        self.tokens.lock().unwrap().remove(&token);
+        let status = self.end(&pass.key);
+        drop(pass);
         if finished? {
             return Ok(());
         }
@@ -397,20 +418,25 @@ impl Athen {
     }
 }
 
-/// The user's secret, made once for each project so that a client connects once.
-fn secret(path: &Path) -> Result<String> {
-    if let Ok(secret) = std::fs::read_to_string(path)
-        && secret.len() >= 32
-    {
-        return Ok(secret);
+/// The key of a turn. However the turn ends, the key and the file that has it end too.
+struct Pass<'a> {
+    keys: &'a Keys,
+    key: String,
+    config: PathBuf,
+}
+
+impl Drop for Pass<'_> {
+    fn drop(&mut self) {
+        self.keys.end_turn(&self.key);
+        let _ = std::fs::remove_file(&self.config);
     }
-    let secret = uuid::Uuid::new_v4().simple().to_string() + &uuid::Uuid::new_v4().simple().to_string();
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    std::io::Write::write_all(&mut options.open(path)?, secret.as_bytes())?;
-    Ok(secret)
+}
+
+/// Never twice the same, even after a restart. It is no secret.
+fn new_epoch() -> String {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{}.{}", now.as_nanos(), COUNT.fetch_add(1, SeqCst))
 }
 
 /// What an agent receives when it wakes up. Its profile comes first (its name, its prompt, and the
@@ -464,7 +490,7 @@ mod tests {
     use super::*;
 
     fn store() -> Sqlite {
-        let path = std::env::temp_dir().join(format!("athen-{}.db", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("athen-{}.db", new_epoch()));
         let store = Sqlite::open(&path).unwrap();
         for slug in ["louis", "marie"] {
             store.add_agent(&Agent { slug: slug.into(), ..Agent::default() }).unwrap();
@@ -530,7 +556,7 @@ mod tests {
 
     #[test]
     fn agents_open_channels_and_write_in_the_others() {
-        let folder = std::env::temp_dir().join(format!("athen-{}", uuid::Uuid::new_v4()));
+        let folder = std::env::temp_dir().join(format!("athen-{}", new_epoch()));
         let a = Athen::open(&folder, 0, &[]).unwrap();
         a.set_paused(true);
         a.store.add_agent(&Agent { slug: "louis".into(), ..Agent::default() }).unwrap();
@@ -568,7 +594,7 @@ mod tests {
     fn agents_can_only_read() {
         let s = store();
         assert_eq!(s.query("SELECT slug FROM agents").unwrap(), "slug\nlouis\nmarie");
-        for sql in ["DELETE FROM agents", "VACUUM INTO 'copy.db'", "nonsense"] {
+        for sql in ["DELETE FROM agents", "VACUUM INTO 'copy.db'", "ATTACH 'other.db' AS o", "nonsense"] {
             assert!(s.query(sql).is_err(), "{sql}");
         }
     }
@@ -600,34 +626,86 @@ mod tests {
     }
 
     #[test]
-    fn a_client_looks_and_acts_with_the_secret_only() {
-        let folder = std::env::temp_dir().join(format!("athen-{}", uuid::Uuid::new_v4()));
+    fn the_server_refuses_what_it_should() {
+        use std::io::{Read, Write};
+        let folder = std::env::temp_dir().join(format!("athen-{}", new_epoch()));
+        let a = Athen::open(&folder, 0, &[("index.html", "text/html", b"page")]).unwrap();
+        let host = a.address.trim_start_matches("http://").to_string();
+        let ask = |request: String| {
+            let mut stream = std::net::TcpStream::connect(&host).unwrap();
+            write!(stream, "{request}\r\nHost: {host}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            answer
+        };
+        let code = |request: String| ask(request)[9..12].to_string();
+        let (user, json) =
+            (format!("\r\nAuthorization: Bearer {}", a.window_key()), "\r\nContent-Type: application/json");
+        let agent = format!("\r\nAuthorization: Bearer {}", a.keys.start_turn("louis", GENERAL).unwrap());
+        let post = |path: &str, more: &str| code(format!("POST {path} HTTP/1.1{more}"));
+
+        assert_eq!(post("/api/act", &format!("{user}{json}")), "400", "the right key goes through");
+        assert_eq!(post("/mcp", &agent), "202", "so does the key of an agent");
+        assert_eq!(post("/api/act", json), "401", "no key");
+        assert_eq!(post("/api/act", &format!("{agent}{json}")), "401", "an agent is not the user");
+        assert_eq!(post("/mcp", &user), "401", "nor the user an agent");
+        assert_eq!(post("/api/act", &user), "415", "a plain form");
+        assert_eq!(post("/api/act", &format!("{user}{json}\r\nOrigin: https://evil.example")), "403", "another site");
+        assert_eq!(post("/api/act", &format!("{user}{json}\r\nOrigin: null")), "403", "a hidden one");
+        assert_eq!(post("/api/act", &format!("{user}{json}\r\nOrigin: http://{host}")), "400", "the page itself");
+        assert_eq!(code(format!("GET /api/look HTTP/1.1{user}")), "405");
+        for path in ["/.athen/password", "/../.athen/password", "/%2e%2e/.athen/athen.db", "//etc/passwd"] {
+            assert_eq!(code(format!("GET {path} HTTP/1.1{user}")), "404", "{path}");
+        }
+        let page = ask("GET / HTTP/1.1".into());
+        assert!(page.contains("Content-Security-Policy: default-src 'none'") && page.contains("X-Frame-Options: DENY"));
+
+        // Many wrong keys at once: one of them waits, the others are sent away, and the right one never waits.
+        let start = Instant::now();
+        let codes: Vec<_> = std::thread::scope(|s| {
+            let tries: Vec<_> = (0..12)
+                .map(|i| {
+                    let post = &post;
+                    s.spawn(move || post("/api/act", &format!("\r\nAuthorization: Bearer {i}{json}")))
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(100));
+            let right = Instant::now();
+            post("/api/act", &format!("{user}{json}"));
+            assert!(right.elapsed() < Duration::from_millis(500));
+            tries.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(codes.iter().filter(|c| *c == "429").count() >= 10, "{codes:?}");
+        assert!(start.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_client_looks_and_acts_with_the_password_only() {
+        let folder = std::env::temp_dir().join(format!("athen-{}", new_epoch()));
         let a = Athen::open(&folder, 0, &[("index.html", "text/html", b"page")]).unwrap();
         a.set_paused(true);
         a.store.add_agent(&Agent { slug: "louis".into(), ..Agent::default() }).unwrap();
-        let (address, secret) = (a.address.trim_start_matches("http://").to_string(), a.secret.clone());
-        let ask = |path: &str, secret: &str, body: String| {
+        let (address, password) = (a.address.trim_start_matches("http://").to_string(), a.window_key().to_string());
+        let ask = |path: &str, password: &str, body: String| {
             use std::io::{Read, Write};
             let mut stream = std::net::TcpStream::connect(&address).unwrap();
-            write!(stream, "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {secret}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            write!(stream, "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {password}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
             let mut answer = String::new();
             stream.read_to_string(&mut answer).unwrap();
             let (head, body) = answer.split_once("\r\n\r\n").unwrap();
             (head[9..12].to_string(), body.to_string())
         };
         let look = |l: &Look| {
-            serde_json::from_str::<View>(&ask("/api/look", &secret, serde_json::to_string(l).unwrap()).1).unwrap()
+            serde_json::from_str::<View>(&ask("/api/look", &password, serde_json::to_string(l).unwrap()).1).unwrap()
         };
         let act = |x: Action| {
-            serde_json::from_str::<Answer>(&ask("/api/act", &secret, serde_json::to_string(&x).unwrap()).1).unwrap()
+            serde_json::from_str::<Answer>(&ask("/api/act", &password, serde_json::to_string(&x).unwrap()).1).unwrap()
         };
 
-        for bad in ["", "wrong"] {
-            assert_eq!(ask("/api/act", bad, "{}".into()).0, "401");
-        }
-        assert_eq!(ask("/api/act", &secret, "{}".into()).0, "400");
+        assert_eq!(ask("/api/act", "wrong", "{}".into()).0, "401");
+        assert_eq!(ask("/api/act", &password, "{}".into()).0, "400");
         assert_eq!(ask("/", "", String::new()), ("200".into(), "page".into()));
-        assert_eq!(ask("/.athen/secret", "", String::new()).0, "404");
+        assert_eq!(ask("/.athen/password", "", String::new()).0, "404");
 
         act(Action::Post { channel: GENERAL.into(), text: "one".into() }).unwrap();
         assert!(act(Action::Post { channel: GENERAL.into(), text: " ".into() }).is_err());

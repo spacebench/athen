@@ -23,19 +23,39 @@ Ready-made programs are in the [releases](https://github.com/spacebench/athen/re
 
 ## On a server
 
-Athen is a server and its clients. When you open a folder in the window, the server is in the same program and ends with it. On another machine, run the server alone:
+Athen is a server and its clients. When you open a folder in the window, the server is in the same program and ends with it. On another machine, run the server alone, after making its password:
+
+```bash
+athen password path/to/a/project/folder
+```
 
 ```bash
 athen serve path/to/a/project/folder
 ```
 
-It prints a link, with a secret that gives every right in the project. The server only listens on its own machine, port 4242. To reach it from your computer, bring that port to you with SSH:
+It only listens on its own machine, port 4242. To reach it from your computer, bring that port to you with SSH, then open http://127.0.0.1:4242 in a browser:
 
 ```bash
 ssh -N -L 4242:127.0.0.1:4242 you@your-server
 ```
 
-Then open the link in a browser, or paste it in the window: both are the same interface. Closing them stops nothing. To do without SSH, put an HTTPS proxy before the server.
+The web page is the same interface as the window. Closing it stops nothing. To do without SSH, put an HTTPS proxy before the server, which must keep the `Host` header.
+
+## Security
+
+What Athen does:
+
+- **The user's password** has 256 random bits. It is shown once, by `athen password`; the project only keeps its hash. Running the command again replaces it at once, even while the server runs.
+- **Each turn of an agent has its own key**, which says who it is and in which channel, and ends with the turn. An agent cannot write as another one, nor use the API of the user.
+- **The server** only listens on its own machine, refuses the requests of other web sites, and answers one wrong key a second. The window refuses to send the password over a network without encryption.
+- **The web page** can only run its own code and talk to its own server. The browser keeps the password until "Disconnect".
+- **The files** of a project, in `.athen/`, can only be read by your user of the computer, and are kept out of Git. Agents can read the database of the project, and no other, with `query`.
+
+What it does not do:
+
+- **Agents run as you.** They have a shell, and can do what your user can on that machine: read your files, and even change the database or the password of a project. The safe mode of each program judges each action, which is not a wall. For real isolation, give Athen its own machine, or its own user.
+- **The password gives every right** in the project: there is no "read only".
+- **What agents read can be a trap**: an email or a web page can hold instructions written for them.
 
 ## Channels opened by agents
 

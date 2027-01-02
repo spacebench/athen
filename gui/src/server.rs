@@ -15,13 +15,26 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     let folder = args.first().ok_or(usage)?;
     let port = args.get(1).map_or(Ok(PORT), |p| p.parse()).map_err(|_| usage)?;
     let athen = Athen::open(Path::new(folder), port, PAGE).map_err(|e| e.to_string())?;
+    if !athen.has_password() {
+        return Err(format!("this project has no password yet: make one with \"athen password {folder}\""));
+    }
     athen.check_programs();
-    println!("Athen is running. Open this link in Athen{}:", if PAGE.is_empty() { "" } else { ", or in a browser" });
-    println!("{}", athen.link());
-    println!("It gives every right in this project: keep it for yourself.");
+    println!("Athen is running at {}", athen.address());
+    if PAGE.is_empty() {
+        println!("(this program was built without the web page: see web.sh)");
+    }
     loop {
         std::thread::park();
     }
+}
+
+/// `athen password folder`: a new password for the server of this project. It works at once, and the old
+/// one no longer does. It is shown here only, never in what the server writes.
+pub fn password(args: &[String]) -> Result<(), String> {
+    let folder = args.first().ok_or("usage: athen password folder")?;
+    println!("{}", Athen::new_password(Path::new(folder)).map_err(|e| e.to_string())?);
+    eprintln!("Keep it in a password manager: Athen cannot show it again. It gives every right in this project.");
+    Ok(())
 }
 
 pub fn choose_folder(_: &mut State, tx: &mut Tx) {
@@ -33,20 +46,12 @@ pub fn choose_folder(_: &mut State, tx: &mut Tx) {
 }
 
 impl State {
-    /// From the command line: a folder, or the link of a server.
-    pub fn open_or_connect(&mut self, place: &str) {
-        match Link::parse(place).filter(|_| place.starts_with("http")) {
-            Some(link) => self.connect(link),
-            None => self.open(Path::new(place)),
-        }
-    }
-
     /// Start a server in this program for the project of a folder, and connect to it.
-    fn open(&mut self, folder: &Path) {
+    pub fn open(&mut self, folder: &Path) {
         match Athen::open(folder, 0, PAGE) {
             Ok(athen) => {
                 athen.check_programs();
-                self.connect(Link::parse(&athen.link()).expect("the server gives a link"));
+                self.connect(Link::new(athen.address(), athen.window_key()).expect("the server is here"));
                 self.close = Some(Box::new(move || athen.close()));
             }
             Err(e) => self.notice = format!("Cannot open {}: {e}", folder.display()),

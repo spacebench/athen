@@ -1,7 +1,7 @@
 //! Where everything is kept. All the SQL of the project is in this file: to support another
 //! database (PostgreSQL...), implement `Store` for it.
 use crate::{Agent, Entry, Message, Result, Session};
-use rusqlite::{Connection, OpenFlags, params, types::ValueRef};
+use rusqlite::{Connection, OpenFlags, limits::Limit, params, types::ValueRef};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -152,6 +152,7 @@ impl Store for Sqlite {
     fn query(&self, sql: &str) -> Result<String> {
         // A connection of its own, opened read-only: a long query blocks nobody.
         let db = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?; // no other file than this one
         let mut stmt = db.prepare(sql)?;
         if !stmt.readonly() {
             return Err("only read queries are allowed".into());

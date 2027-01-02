@@ -1,6 +1,7 @@
 //! The agent programs a session can run in. To add one, implement `Harness` and list it in
 //! `HARNESSES`.
 use crate::acp::Acp;
+use crate::keys::write_private;
 use crate::{Result, Session};
 pub use athen_api::{Choice, Choices, Problem};
 use serde_json::{Value, json};
@@ -36,8 +37,8 @@ pub struct Turn<'a> {
     pub input: &'a str,
     /// The project folder, where the agent works.
     pub folder: &'a Path,
-    /// A place for config files.
-    pub dir: &'a Path,
+    /// A file for the configuration of the program, if it needs one. It is removed after the turn.
+    pub config: &'a Path,
     /// The MCP server, and the session's token for it.
     pub url: &'a str,
     pub token: &'a str,
@@ -160,15 +161,10 @@ impl Harness for Claude {
     }
 
     fn command(&self, turn: &Turn) -> Result<Command> {
-        let (session, agent, url, token) = (turn.session, &turn.session.agent, turn.url, turn.token);
-        let config = turn.dir.join(format!("{}.{}.mcp.json", agent.slug, session.channel));
-        std::fs::write(
-            &config,
-            json!({"mcpServers": {"athen": {
-                "type": "http", "url": url, "alwaysLoad": true, "headers": {"Authorization": format!("Bearer {token}")}
-            }}})
-            .to_string(),
-        )?;
+        let (session, agent) = (turn.session, &turn.session.agent);
+        let headers = json!({"Authorization": format!("Bearer {}", turn.token)});
+        let athen = json!({"type": "http", "url": turn.url, "alwaysLoad": true, "headers": headers});
+        write_private(turn.config, &json!({"mcpServers": {"athen": athen}}).to_string())?;
         let mut cmd = Command::new("claude");
         cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto"])
             .args([
@@ -180,7 +176,7 @@ impl Harness for Claude {
             .args(["--disallowedTools", "SendMessage,ListAgents"])
             .args(["--model", &agent.model, "--effort", &agent.effort])
             .arg("--mcp-config")
-            .arg(config);
+            .arg(turn.config);
         if let Some(id) = &session.id {
             cmd.args(["--resume", id]);
         }

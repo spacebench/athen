@@ -1,28 +1,24 @@
-//! The tools of the agents, in MCP: `query`, `post` and `open_channel`. Each session has its own token, so the sender and the channel of a message are known, never declared.
-use crate::server::{bearer, body, end, header};
+//! The tools of the agents, in MCP: `query`, `post` and `open_channel`. Each turn has its own key, so the sender and the channel of a message are known, never declared.
+use crate::server::{body, code, json as respond};
 use crate::{Athen, Result};
 use serde_json::{Value, json};
-use tiny_http::{Method, Request, Response};
+use tiny_http::{Request, ResponseBox};
 
-pub fn handle(mut request: Request, athen: &Athen) {
-    let Some((slug, channel)) = athen.session_of(&bearer(&request)) else { return end(request, 401) };
-    if *request.method() != Method::Post {
-        return end(request, 405); // no server-sent stream
-    }
-    let Some(call) = body::<Value>(&mut request) else { return end(request, 400) };
+/// The server has checked the key: the call is from this agent, in this channel.
+pub fn answer(request: &mut Request, athen: &Athen, agent: &str, channel: &str) -> ResponseBox {
+    let Some(call) = body::<Value>(request) else { return code(400) };
     if call["id"].is_null() {
-        return end(request, 202); // a notification: no answer
+        return code(202); // a notification: no answer
     }
     let mut reply = json!({"jsonrpc": "2.0", "id": call["id"]});
-    match answer(&call, &slug, &channel, athen) {
+    match result(&call, agent, channel, athen) {
         Some(result) => reply["result"] = result,
         None => reply["error"] = json!({"code": -32601, "message": "unknown method or tool"}),
     }
-    let reply = Response::from_string(reply.to_string());
-    let _ = request.respond(reply.with_header(header("Content-Type", "application/json")));
+    respond(&reply)
 }
 
-fn answer(call: &Value, slug: &str, channel: &str, athen: &Athen) -> Option<Value> {
+fn result(call: &Value, slug: &str, channel: &str, athen: &Athen) -> Option<Value> {
     let params = &call["params"];
     Some(match call["method"].as_str()? {
         "initialize" => json!({
