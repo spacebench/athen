@@ -106,7 +106,9 @@ struct State {
     handle: AppHandle<State>,
     project: Option<Project>,
     /// Why agents cannot run on this computer, if so.
-    problem: String,
+    problem: Option<harness::Problem>,
+    /// Its command was just copied.
+    copied: bool,
     /// The long tool entries shown in full.
     unfolded: HashSet<i64>,
     /// The agent whose reset waits for a confirmation.
@@ -260,8 +262,27 @@ fn start(s: &State, k: &Kit) -> El {
         .child(text("Choose the folder your agents will work in, or create a new one.")
             .font(k.ty.ui).color(k.c.text_muted))
         .child(Button::new("Open a folder").variant(ButtonVariant::Contrast).on_press(open).build(k).key("open"))
-        .child(text(s.problem.clone()).font(k.ty.ui).color(k.c.warning.fg).max_w(600.0).wrap())
+        .children(s.problem.as_ref().map(|p| problem(p, s.copied, k)))
         .child(text(s.notice.clone()).font(k.ty.small).color(k.c.danger.fg).max_w(600.0).wrap())
+}
+
+/// What prevents the agents from running, with the command to paste.
+fn problem(p: &harness::Problem, copied: bool, k: &Kit) -> El {
+    let command = p.command;
+    let words = |words: &str| text(words).font(k.ty.ui).color(k.c.text_base).w_full().wrap();
+    col().w(520.0).mt(16.0).padding(18.0).gap(12.0).radius(10.0).fill(k.c.layer_02).border(1.0, k.c.warning.fg)
+        .child(text(p.title).font(k.ty.body_medium).color(k.c.warning.fg))
+        .child(words(p.why))
+        .child(words(p.place).font(k.ty.ui_medium))
+        .child(row().w_full().gap(8.0).items_center()
+            .child(text(command).font(k.ty.mono).color(k.c.text_base).selectable(true)
+                .grow(1.0).px(12.0).py(8.0).radius(6.0).fill(k.c.page))
+            .child(Button::new(if copied { "Copied" } else { "Copy" }).variant(ButtonVariant::Contrast)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.copy(command);
+                    s.copied = true;
+                }).build(k).key("copy-command")))
+        .child(words(p.then))
 }
 
 fn sidebar(s: &State, project: &Project, k: &Kit, dark: bool) -> El {
@@ -305,8 +326,8 @@ fn sidebar(s: &State, project: &Project, k: &Kit, dark: bool) -> El {
 }
 
 fn channel(s: &State, snap: &Snapshot, k: &Kit, dark: bool) -> El {
-    let status = if !s.problem.is_empty() {
-        &s.problem
+    let status = if let Some(problem) = &s.problem {
+        problem.title
     } else if snap.paused {
         "Paused: nobody is woken up"
     } else if snap.exhausted {
@@ -474,14 +495,15 @@ fn main() {
     let handle = app.handle();
     let checked = app.handle();
     std::thread::spawn(move || {
-        let problems: Vec<_> = harness::HARNESSES.iter().filter_map(|h| h.check().err()).collect();
-        checked.update(move |s, _| s.problem = problems.join(" "));
+        let problem = harness::HARNESSES.iter().find_map(|h| h.check().err());
+        checked.update(move |s, _| s.problem = problem);
     });
     app.init(move || {
         let mut state = State {
             handle,
             project: None,
-            problem: String::new(),
+            problem: None,
+            copied: false,
             unfolded: HashSet::new(),
             resetting: None,
             new_channel: TextEdit::new(""),

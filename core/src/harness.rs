@@ -10,13 +10,23 @@ pub trait Harness: Send + Sync {
     fn models(&self) -> &'static [&'static str];
     fn efforts(&self) -> &'static [&'static str];
     /// Whether it can work on this computer; if not, what the user must do.
-    fn check(&self) -> std::result::Result<(), String>;
+    fn check(&self) -> std::result::Result<(), Problem>;
     /// The command for one turn: it starts the session, or resumes it when `session.id` is set.
     /// The message is written to its standard input. `dir` is a place for config files; `url`
     /// and `token` lead to the MCP server.
     fn command(&self, session: &Session, dir: &Path, url: &str, token: &str) -> Result<Command>;
     /// What one line of its output says.
     fn parse(&self, line: &str) -> Vec<Event>;
+}
+
+/// Why a harness cannot work on this computer, and the command that repairs it.
+#[derive(Clone, Debug)]
+pub struct Problem {
+    pub title: &'static str,
+    pub why: &'static str,
+    pub place: &'static str,
+    pub command: &'static str,
+    pub then: &'static str,
 }
 
 pub enum Event {
@@ -59,15 +69,40 @@ impl Harness for Claude {
         &["low", "medium", "high", "xhigh", "max"]
     }
 
-    fn check(&self) -> std::result::Result<(), String> {
+    fn check(&self) -> std::result::Result<(), Problem> {
         let Ok(out) = hidden(Command::new("claude").args(["auth", "status"])).output() else {
-            return Err("Claude Code was not found. Install it from claude.com/claude-code, log in, then restart Athen.".into());
+            return Err(Problem {
+                title: "The \"claude\" command is missing",
+                why: "Your agents run with the command line version of Claude Code. Claude Desktop is a \
+                      separate program and does not install it.",
+                place: if cfg!(windows) { "Paste this in PowerShell:" } else { "Paste this in a terminal:" },
+                command: if cfg!(windows) {
+                    "irm https://claude.ai/install.ps1 | iex"
+                } else {
+                    "curl -fsSL https://claude.ai/install.sh | bash"
+                },
+                then: "Open a new terminal, run \"claude\" once to log in, then restart Athen.",
+            });
         };
         let status: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
         match status["loggedIn"].as_bool() {
             Some(true) => Ok(()),
-            Some(false) => Err("Claude Code is not logged in. Run \"claude\" in a terminal to log in, then restart Athen.".into()),
-            None => Err("Claude Code does not answer as expected. Run \"claude update\" in a terminal, then restart Athen.".into()),
+            Some(false) => Err(Problem {
+                title: "Claude Code is not logged in",
+                why: "The \"claude\" command is installed, but it has no account to work with. It has its own \
+                      login, separate from Claude Desktop.",
+                place: "Run this in a terminal, and log in:",
+                command: "claude",
+                then: "Then restart Athen.",
+            }),
+            None => Err(Problem {
+                title: "Claude Code needs an update",
+                why: "The \"claude\" command is installed, but it did not answer as expected. It is probably \
+                      too old.",
+                place: "Run this in a terminal:",
+                command: "claude update",
+                then: "Then restart Athen.",
+            }),
         }
     }
 

@@ -11,8 +11,8 @@ it, only contexts: **an agent in a channel is a session, and a tag wakes it up.*
 
 ## Run
 
-You need Rust and [Claude Code](https://claude.com/claude-code), logged in (`claude` must be in
-your `PATH`; on Windows, as `claude.exe`).
+You need Rust and the [Claude Code](https://claude.com/claude-code) command line, logged in:
+`claude` must be in your `PATH` (on Windows, as `claude.exe`). Claude Desktop does not install it.
 
 ```bash
 cargo run -p athen-gui
