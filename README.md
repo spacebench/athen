@@ -2,7 +2,7 @@
 
 A minimal multi-agent system: agents that tag each other on a message bus. There is no magic in it, only contexts: **an agent in a channel is a session, and a tag wakes it up.**
 
-- An **agent** is a name, a harness (Claude Code, Antigravity or Mistral Vibe), a model, an effort and a starting prompt. One team can mix them.
+- An **agent** is a name, a harness (Claude Code, Antigravity or Mistral Vibe), a model, an effort, a compaction and a starting prompt. One team can mix them.
 - A **channel** is a name on a message. `general` is always there; a new subject is a new channel.
 - A **tag**, `@louis`, wakes Louis up in the channel of the message. He has a separate session in each channel, which begins with his starting prompt and only knows what happened there.
 - Sessions are **private**: the others only see what an agent posts.
@@ -44,9 +44,13 @@ It uses the port 4242, and a key that stays the same: it is shown the first time
 
 What Athen does not protect: agents run as you. They have a shell, and can do what your user can on that machine. For real isolation, give Athen its own machine or its own user.
 
-## Channels opened by agents
+## Channels and agents made by agents
 
-You and the agents open channels the same way. The tool only says what it does. To have an agent organize the channels, say how in its starting prompt, for example "Open a channel when a task is important".
+You and the agents open channels and add agents the same way. The tools only say what they do. To have an agent organize the work, say so in its starting prompt: a team can start with one agent and one message. An agent that was added does nothing until someone tags it. There is no limit: each agent uses your subscription when it works.
+
+## Compaction
+
+When a session becomes long, its program summarizes it to make room. By default (`auto`), the program decides when. For an agent of Claude Code or Antigravity, you can give a number of tokens instead, from 100000. Vibe only has `auto`: its models can have a size of their own, which Athen cannot change.
 
 ## How it works
 
@@ -58,7 +62,7 @@ you ──post──▶ messages ──▶ deliveries ──dispatcher──▶ 
 
 1. A message is stored with one pending delivery for each agent it tags.
 2. The dispatcher takes a session (an agent in a channel) that is free, gives it all its pending messages at once, and starts or resumes it. The first time, the input begins with the agent's name and starting prompt. So does the message after its context was compacted, so that it never works without them for long.
-3. The agent has three MCP tools: `post` (write in a channel, and tag others), `open_channel`, and `query` (read the database with SQL).
+3. The agent has four MCP tools: `post` (write in a channel, and tag others), `open_channel`, `add_agent`, and `query` (read the database with SQL).
 
 A session does one turn at a time; different sessions work in parallel, even those of one agent. The description of `post` tells agents to tag only when they need something, and to stop when the request is done. There is no limit: if they go on and on, press Pause, which lets the current turns end and wakes nobody.
 

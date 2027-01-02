@@ -2,7 +2,9 @@
 //! `HARNESSES`.
 use crate::acp::Acp;
 use crate::keys::write_private;
+use crate::mcp::TOOLS;
 use crate::{Result, Session};
+use athen_api::AUTO;
 pub use athen_api::{Choice, Choices, Problem};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -48,7 +50,7 @@ pub enum Event {
     /// The session's id, to resume it next time. It comes once the session has its input.
     Session(String),
     Text(String),
-    /// The tool's name, a space, and its arguments in JSON. Ours are `post`, `query` and `open_channel`.
+    /// The tool's name, a space, and its arguments in JSON. Ours are in `mcp::TOOLS`.
     ToolCall(String),
     ToolResult(String),
     /// Something it asked to do and that Athen refused, as in `ToolCall`.
@@ -63,6 +65,7 @@ pub static HARNESSES: &[&dyn Harness] = &[
         name: "antigravity",
         program: &["agy", "acp"],
         mode: "auto",
+        compaction: Some("AGY_CLI_AUTO_COMPACT_OVERRIDE"),
         problem: Problem {
             title: Cow::Borrowed("Antigravity is not ready"),
             why: Cow::Borrowed("The \"agy\" command is missing, or it is not logged in."),
@@ -75,6 +78,7 @@ pub static HARNESSES: &[&dyn Harness] = &[
         name: "vibe",
         program: &["vibe-acp"],
         mode: "smart-approve",
+        compaction: None,
         problem: Problem {
             title: Cow::Borrowed("Mistral Vibe is not ready"),
             why: Cow::Borrowed("The \"vibe\" command is missing, or it is not logged in."),
@@ -135,6 +139,7 @@ impl Harness for Claude {
                 Ok(Choices {
                     models: list(&["sonnet", "opus", "haiku", "fable"]),
                     efforts: list(&["low", "medium", "high", "xhigh", "max"]),
+                    compaction: true,
                 })
             }
             Some(false) => Err(Problem {
@@ -167,16 +172,15 @@ impl Harness for Claude {
         write_private(turn.config, &json!({"mcpServers": {"athen": athen}}).to_string())?;
         let mut cmd = Command::new("claude");
         cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto"])
-            .args([
-                "--allowedTools",
-                "mcp__athen__query,mcp__athen__post,mcp__athen__open_channel",
-                "--strict-mcp-config",
-            ])
+            .args(["--allowedTools", &TOOLS.map(|t| format!("mcp__athen__{t}")).join(","), "--strict-mcp-config"])
             // Claude Code's own messaging reaches the user's other sessions, not the team.
             .args(["--disallowedTools", "SendMessage,ListAgents"])
             .args(["--model", &agent.model, "--effort", &agent.effort])
             .arg("--mcp-config")
             .arg(turn.config);
+        if agent.compaction != AUTO {
+            cmd.args(["--autocompact", &agent.compaction]);
+        }
         if let Some(id) = &session.id {
             cmd.args(["--resume", id]);
         }

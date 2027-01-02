@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS agents (
   harness TEXT NOT NULL,
   model TEXT NOT NULL,
   effort TEXT NOT NULL,
-  prompt TEXT NOT NULL
+  prompt TEXT NOT NULL,
+  compaction TEXT NOT NULL DEFAULT 'auto' -- after how many tokens its sessions are summarized
 );
 CREATE TABLE IF NOT EXISTS channels (
   id INTEGER PRIMARY KEY,
@@ -132,12 +133,26 @@ impl Sqlite {
         if db.prepare("SELECT refresh FROM sessions").is_err() {
             db.execute_batch("ALTER TABLE sessions ADD COLUMN refresh TEXT NOT NULL DEFAULT ''")?;
         }
+        if db.prepare("SELECT compaction FROM agents").is_err() {
+            db.execute_batch("ALTER TABLE agents ADD COLUMN compaction TEXT NOT NULL DEFAULT 'auto'")?;
+        }
         Ok(Self { path: path.into(), db: Mutex::new(db) })
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().unwrap()
     }
+}
+
+fn agent(r: &rusqlite::Row) -> rusqlite::Result<Agent> {
+    Ok(Agent {
+        slug: r.get(0)?,
+        harness: r.get(1)?,
+        model: r.get(2)?,
+        effort: r.get(3)?,
+        compaction: r.get(4)?,
+        prompt: r.get(5)?,
+    })
 }
 
 fn message(r: &rusqlite::Row) -> rusqlite::Result<Message> {
@@ -185,26 +200,17 @@ impl Store for Sqlite {
 
     fn add_agent(&self, a: &Agent) -> Result<()> {
         self.db().execute(
-            "INSERT INTO agents (slug, harness, model, effort, prompt) VALUES (?, ?, ?, ?, ?)",
-            params![a.slug, a.harness, a.model, a.effort, a.prompt],
+            "INSERT INTO agents (slug, harness, model, effort, compaction, prompt) VALUES (?, ?, ?, ?, ?, ?)",
+            params![a.slug, a.harness, a.model, a.effort, a.compaction, a.prompt],
         )?;
         Ok(())
     }
 
     fn agents(&self) -> Result<Vec<Agent>> {
         let db = self.db();
-        let mut stmt = db.prepare("SELECT slug, harness, model, effort, prompt FROM agents ORDER BY rowid")?;
-        Ok(stmt
-            .query_map([], |r| {
-                Ok(Agent {
-                    slug: r.get(0)?,
-                    harness: r.get(1)?,
-                    model: r.get(2)?,
-                    effort: r.get(3)?,
-                    prompt: r.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?)
+        let mut stmt =
+            db.prepare("SELECT slug, harness, model, effort, compaction, prompt FROM agents ORDER BY rowid")?;
+        Ok(stmt.query_map([], |r| agent(r))?.collect::<rusqlite::Result<_>>()?)
     }
 
     fn post(&self, channel: &str, origin: &str, sender: &str, text: &str, recipients: &[String]) -> Result<i64> {
@@ -247,7 +253,7 @@ impl Store for Sqlite {
         let tx = db.transaction()?;
         let found = tx
             .prepare(&format!(
-                "SELECT slug, harness, model, effort, prompt, d.channel, session_id, coalesce(refresh, '') FROM {ALL} d
+                "SELECT slug, harness, model, effort, compaction, prompt, d.channel, session_id, coalesce(refresh, '') FROM {ALL} d
              JOIN agents ON slug = d.agent
              LEFT JOIN sessions s ON s.agent = d.agent AND s.channel = d.channel
              WHERE d.status = 'pending'
@@ -256,16 +262,10 @@ impl Store for Sqlite {
             ))?
             .query_map([], |r| {
                 Ok(Session {
-                    agent: Agent {
-                        slug: r.get(0)?,
-                        harness: r.get(1)?,
-                        model: r.get(2)?,
-                        effort: r.get(3)?,
-                        prompt: r.get(4)?,
-                    },
-                    channel: r.get(5)?,
-                    id: r.get(6)?,
-                    refresh: r.get(7)?,
+                    agent: agent(r)?,
+                    channel: r.get(6)?,
+                    id: r.get(7)?,
+                    refresh: r.get(8)?,
                 })
             })?
             .next()

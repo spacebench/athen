@@ -13,6 +13,7 @@ fn main() -> athen_core::Result<()> {
             harness: "claude".into(),
             model: "sonnet".into(),
             effort: "low".into(),
+            compaction: "auto".into(),
         })?;
     }
     athen.post(GENERAL, USER, "@louis give @marie a short riddle. When she answers, tell me if she is right.")?;

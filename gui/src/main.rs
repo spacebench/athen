@@ -11,7 +11,7 @@
 mod link;
 mod server;
 
-use athen_api::{Action, Agent, Choice, Choices, Entry, GENERAL, Look, Problem, View};
+use athen_api::{AUTO, Action, Agent, Choice, Choices, Entry, GENERAL, Look, Problem, View};
 use link::Link;
 use rune::{
     App, AppHandle, AppSpec, Color, Cx, El, PopupMenuRequest, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text,
@@ -91,6 +91,7 @@ struct Form {
     harness: String,
     model: String,
     effort: String,
+    compaction: TextEdit,
     error: Option<String>,
 }
 
@@ -104,6 +105,7 @@ impl Form {
             harness: String::new(),
             model: String::new(),
             effort: String::new(),
+            compaction: TextEdit::new(AUTO),
             error: None,
         }
     }
@@ -113,6 +115,7 @@ impl Form {
         self.harness = harness.into();
         self.model = first(&choices.models);
         self.effort = first(&choices.efforts);
+        self.compaction = TextEdit::new(AUTO);
     }
 }
 
@@ -250,6 +253,7 @@ impl State {
             harness: form.harness.clone(),
             model: form.model.clone(),
             effort: form.effort.clone(),
+            compaction: form.compaction.text.trim().to_lowercase(),
             prompt: form.prompt.text.trim().into(),
         };
         self.act(Action::AddAgent(agent), |s, answer| match answer {
@@ -742,6 +746,16 @@ fn form_dialog(s: &State, form: &Form, k: &Kit, dark: bool, layer: &mut Vec<El>)
         .on_submit(|s: &mut State, _: &mut Tx| s.add_agent())
         .build(k)
         .key("name");
+    let compaction = s.harnesses().any(|(name, c)| *name == form.harness && c.compaction).then(|| {
+        let input = TextInput::new(&form.compaction)
+            .label("Compaction")
+            .width(None)
+            .on_edit_opt(|s: &mut State| s.form.as_mut().map(|f| &mut f.compaction))
+            .on_submit(|s: &mut State, _: &mut Tx| s.add_agent())
+            .build(k)
+            .key("compaction");
+        Field::new().label("Compaction: auto, or a number of tokens from 100000").control(input).build(k)
+    });
     let prompt = TextArea::new(&form.prompt)
         .placeholder("What this agent is and does")
         .rows(8)
@@ -762,6 +776,7 @@ fn form_dialog(s: &State, form: &Form, k: &Kit, dark: bool, layer: &mut Vec<El>)
                 .gap(16.0)
                 .child(Field::new().label("Name").control(slug).error_opt(form.error.clone()).build(k))
                 .child(choices)
+                .children(compaction)
                 .child(Field::new().label("Starting prompt").control(prompt).build(k)),
         )
         .footer(

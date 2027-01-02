@@ -5,6 +5,8 @@
 //! there to answer, so Athen does: yes for its own tools, no for anything else.
 use crate::Result;
 use crate::harness::{Choice, Choices, Event, Harness, Problem, Turn, hidden};
+use crate::mcp::TOOLS;
+use athen_api::AUTO;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Lines, Write};
@@ -16,6 +18,8 @@ pub struct Acp {
     pub program: &'static [&'static str],
     /// The name it gives to its safe automatic mode.
     pub mode: &'static str,
+    /// The environment variable that sets its compaction in tokens, if it has one.
+    pub compaction: Option<&'static str>,
     /// What to tell the user when it does not work.
     pub problem: Problem,
 }
@@ -54,7 +58,11 @@ impl Acp {
                 })
                 .unwrap_or_default()
         };
-        Ok(Choices { models: options("model"), efforts: options("thought_level") })
+        Ok(Choices {
+            models: options("model"),
+            efforts: options("thought_level"),
+            compaction: self.compaction.is_some(),
+        })
     }
 }
 
@@ -73,8 +81,13 @@ impl Harness for Acp {
          to wake someone up because you need something; to thank or conclude, leave out the @. When what the user asked is done, stop."
     }
 
-    fn command(&self, _: &Turn) -> Result<Command> {
-        Ok(self.start())
+    fn command(&self, turn: &Turn) -> Result<Command> {
+        let mut cmd = self.start();
+        let compaction = &turn.session.agent.compaction;
+        if let Some(name) = self.compaction.filter(|_| compaction != AUTO) {
+            cmd.env(name, compaction);
+        }
+        Ok(cmd)
     }
 
     fn talk(
@@ -281,7 +294,7 @@ fn describe(call: &Value) -> String {
 /// whole: a shell command that only mentions them is not one of ours.
 fn own_tool(call: &Value) -> Option<(&'static str, &Value)> {
     let input = &call["rawInput"];
-    ["post", "query", "open_channel"].into_iter().find_map(|tool| {
+    TOOLS.into_iter().find_map(|tool| {
         if input["ServerName"] == "athen" && input["ToolName"] == tool {
             return Some((tool, &input["Arguments"])); // Antigravity
         }

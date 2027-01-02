@@ -9,6 +9,9 @@ use std::borrow::Cow;
 pub const GENERAL: &str = "general";
 /// The human's name on the bus.
 pub const USER: &str = "user";
+/// The compaction when its program decides, and the smallest one in tokens.
+pub const AUTO: &str = "auto";
+pub const MIN_COMPACTION: u64 = 100_000;
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Agent {
@@ -16,6 +19,8 @@ pub struct Agent {
     pub harness: String,
     pub model: String,
     pub effort: String,
+    /// After how many tokens a session is summarized, or "auto" to let its program decide.
+    pub compaction: String,
     pub prompt: String,
 }
 
@@ -49,6 +54,8 @@ pub struct Program {
 pub struct Choices {
     pub models: Vec<Choice>,
     pub efforts: Vec<Choice>,
+    /// Whether the compaction can be a number of tokens; if not, it is only "auto".
+    pub compaction: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

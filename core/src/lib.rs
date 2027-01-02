@@ -193,7 +193,31 @@ impl Athen {
         if agent.slug == USER || self.agents()?.iter().any(|a| a.slug == agent.slug) {
             return Err(format!("@{} is already taken", agent.slug).into());
         }
-        harness::find(&agent.harness).ok_or("unknown harness")?;
+        let harness = harness::find(&agent.harness).ok_or("unknown harness")?.name();
+        // A program that has not answered yet is trusted: its choices are not known.
+        let program = self.programs.lock().unwrap().iter().find(|p| p.name == harness).cloned();
+        let tokens = match program.map(|p| p.state) {
+            Some(Err(problem)) => return Err(problem.title.into()),
+            Some(Ok(has)) => {
+                for (what, value, list) in
+                    [("model", &agent.model, &has.models), ("effort", &agent.effort, &has.efforts)]
+                {
+                    if !list.is_empty() && !list.iter().any(|c| c.value == *value) {
+                        return Err(format!("{harness} has no {what} \"{value}\", only: {}", mcp::values(list)).into());
+                    }
+                }
+                has.compaction
+            }
+            None => true,
+        };
+        if agent.compaction != AUTO {
+            if !tokens {
+                return Err(format!("the compaction of {harness} can only be \"{AUTO}\"").into());
+            }
+            if !agent.compaction.parse().is_ok_and(|n: u64| n >= MIN_COMPACTION) {
+                return Err(format!("the compaction is \"{AUTO}\", or a number of tokens from {MIN_COMPACTION}").into());
+            }
+        }
         self.store.add_agent(agent)?;
         self.change();
         Ok(())
