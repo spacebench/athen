@@ -24,7 +24,7 @@ pub struct Agent {
     pub prompt: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Message {
     pub id: i64,
     pub sender: String,
@@ -32,6 +32,20 @@ pub struct Message {
     pub created_at: String,
     /// The channel its sender was working in, which can be another one.
     pub origin: String,
+    /// The heartbeat that posted it, or 0.
+    pub heartbeat: i64,
+}
+
+/// A message that is posted in a channel again and again.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Heartbeat {
+    pub id: i64,
+    pub channel: String,
+    /// Who set it: its messages are theirs.
+    pub sender: String,
+    /// When, in the cron notation and the local time of the server.
+    pub cron: String,
+    pub text: String,
 }
 
 /// One thing that happened in a session.
@@ -97,6 +111,7 @@ pub struct View {
     pub programs: Vec<Program>,
     pub agents: Vec<Agent>,
     pub channels: Vec<String>,
+    pub heartbeats: Vec<Heartbeat>,
     /// The sessions at work: agent and channel.
     pub working: Vec<(String, String)>,
     pub paused: bool,
@@ -110,6 +125,8 @@ pub enum Action {
     Post { channel: String, text: String },
     AddChannel { name: String },
     AddAgent(Agent),
+    AddHeartbeat { channel: String, cron: String, text: String },
+    StopHeartbeat(i64),
     Reset { agent: String, channel: String },
     Pause(bool),
 }

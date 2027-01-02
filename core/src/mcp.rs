@@ -4,7 +4,7 @@ use crate::{Agent, Athen, Choice, Choices, MIN_COMPACTION, Result};
 use serde_json::{Value, json};
 use tiny_http::{Request, ResponseBox};
 
-pub const TOOLS: [&str; 4] = ["post", "open_channel", "add_agent", "query"];
+pub const TOOLS: [&str; 6] = ["post", "open_channel", "add_agent", "heartbeat", "stop_heartbeat", "query"];
 
 /// The server has checked the key: the call is from this agent, in this channel.
 pub fn answer(request: &mut Request, athen: &Athen, agent: &str, channel: &str) -> ResponseBox {
@@ -38,6 +38,10 @@ fn result(call: &Value, slug: &str, channel: &str, athen: &Athen) -> Option<Valu
                   sessions. A session is summarized after `compaction` tokens: a number from {MIN_COMPACTION}, or auto.\n\n\
                   What is available:\n{}", programs(athen)),
                   &["slug", "harness", "model", "effort", "compaction", "prompt"]),
+            tool("heartbeat", "Schedule a message in a channel: it is posted each time the cron expression says so, in the \
+                  local time of this machine, until it is stopped. Its tags wake agents up, you included.",
+                  &["channel", "cron", "text"]),
+            tool("stop_heartbeat", "Stop a heartbeat.", &["id"]),
             tool("query", &format!("Read anything with a SQL query (read-only). The database:\n\n{}",
                   athen.store.schema()), &["sql"]),
         ]}),
@@ -52,6 +56,12 @@ fn result(call: &Value, slug: &str, channel: &str, athen: &Athen) -> Option<Valu
                     athen.add_agent(&a)?;
                     Ok(format!("@{} is added.", a.slug))
                 }),
+                "heartbeat" => arg("channel").and_then(|to| athen.add_heartbeat(to, slug, arg("cron")?, arg("text")?)),
+                "stop_heartbeat" => {
+                    let id = &params["arguments"]["id"]; // a number, or its text
+                    let id = id.as_i64().or_else(|| id.as_str()?.trim().parse().ok());
+                    id.ok_or_else(|| "the id is a number".into()).and_then(|id| athen.stop_heartbeat(id))
+                }
                 "query" => arg("sql").and_then(|sql| athen.store.query(sql)),
                 _ => return None,
             };

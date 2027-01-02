@@ -3,6 +3,7 @@
 //! This is the server. `Athen` is the whole system; its clients, such as the window, use it through
 //! the API in `athen_api`.
 mod acp;
+mod cron;
 pub mod harness;
 mod keys;
 mod mcp;
@@ -10,6 +11,7 @@ mod server;
 mod store;
 
 pub use athen_api::*;
+use cron::Cron;
 use harness::{Event, Turn};
 use keys::Keys;
 use std::collections::HashMap;
@@ -20,7 +22,7 @@ use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub use store::{Sqlite, Store};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -97,6 +99,8 @@ impl Athen {
         let a = athen.clone();
         std::thread::spawn(move || server::serve(server, a));
         let a = athen.clone();
+        std::thread::spawn(move || a.beat());
+        let a = athen.clone();
         std::thread::spawn(move || woken.iter().for_each(|()| a.dispatch()));
         Ok(athen)
     }
@@ -160,6 +164,7 @@ impl Athen {
             programs: self.programs.lock().unwrap().clone(),
             agents: self.agents()?,
             channels: self.channels()?,
+            heartbeats: self.store.heartbeats()?,
             working: self.working()?,
             paused: self.paused(),
             messages: self.store.messages(&look.channel, message)?,
@@ -176,6 +181,10 @@ impl Athen {
             Action::Post { channel, text } => return self.post(&channel, USER, &text),
             Action::AddChannel { name } => return self.add_channel(&name),
             Action::AddAgent(agent) => self.add_agent(&agent)?,
+            Action::AddHeartbeat { channel, cron, text } => {
+                return self.add_heartbeat(&channel, USER, &cron, &text);
+            }
+            Action::StopHeartbeat(id) => return self.stop_heartbeat(id),
             Action::Reset { agent, channel } => self.reset(&agent, &channel)?,
             Action::Pause(paused) => self.set_paused(paused),
         }
@@ -267,16 +276,63 @@ impl Athen {
 
     /// Put a message in a channel and wake up the agents it tags. Says what it did.
     pub fn post(&self, channel: &str, sender: &str, text: &str) -> Result<String> {
-        self.send(channel, channel, sender, text)
+        self.send(channel, channel, sender, text, 0)
     }
 
     /// An agent's message, from the channel it works in to that one or another that exists.
     fn post_from(&self, origin: &str, channel: &str, sender: &str, text: &str) -> Result<String> {
-        let name = channel_name(channel).unwrap_or_default();
-        if !self.channels()?.contains(&name) {
-            return Err(format!("there is no channel #{}", channel.trim().trim_start_matches('#')).into());
+        self.send(&self.existing(channel)?, origin, sender, text, 0)
+    }
+
+    fn existing(&self, channel: &str) -> Result<String> {
+        let name = channel_name(channel).filter(|n| self.channels().is_ok_and(|all| all.contains(n)));
+        Ok(name.ok_or_else(|| format!("there is no channel #{}", channel.trim().trim_start_matches('#')))?)
+    }
+
+    /// Post a message in a channel each time the cron expression says so, until it is stopped.
+    pub fn add_heartbeat(&self, channel: &str, sender: &str, cron: &str, text: &str) -> Result<String> {
+        let channel = self.existing(channel)?;
+        Cron::parse(cron)?;
+        if text.trim().is_empty() {
+            return Err("the message is empty".into());
         }
-        self.send(&name, origin, sender, text)
+        let (cron, text) = (cron.trim().into(), text.into());
+        let h = Heartbeat { id: 0, channel, sender: sender.into(), cron, text };
+        let id = self.store.add_heartbeat(&h)?;
+        self.change();
+        Ok(format!("Heartbeat {id} is set in #{}.", h.channel))
+    }
+
+    pub fn stop_heartbeat(&self, id: i64) -> Result<String> {
+        if !self.store.stop_heartbeat(id)? {
+            return Err(format!("there is no heartbeat {id}").into());
+        }
+        self.change();
+        Ok(format!("Heartbeat {id} is stopped."))
+    }
+
+    /// The clock. At each new minute, post the heartbeats whose time it is. The minutes that passed while
+    /// the program was closed, or the computer asleep, are lost.
+    fn beat(&self) {
+        let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / 60;
+        let mut last = now();
+        while !self.closed.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(500));
+            let minute = now();
+            if minute != last {
+                last = minute;
+                let _ = self.store.local_time(minute).and_then(|time| self.post_heartbeats(time));
+            }
+        }
+    }
+
+    fn post_heartbeats(&self, time: [u32; 5]) -> Result<()> {
+        for h in self.store.heartbeats()? {
+            if Cron::parse(&h.cron).is_ok_and(|c| c.is_now(time)) {
+                self.send(&h.channel, &h.channel, &h.sender, &h.text, h.id)?;
+            }
+        }
+        Ok(())
     }
 
     /// Open a channel with its first message.
@@ -285,23 +341,24 @@ impl Athen {
         if let Some(name) = taken {
             return Err(format!("there is already a channel #{name}").into());
         }
-        self.send(name, origin, sender, text)
+        self.send(name, origin, sender, text, 0)
     }
 
-    fn send(&self, channel: &str, origin: &str, sender: &str, text: &str) -> Result<String> {
+    fn send(&self, channel: &str, origin: &str, sender: &str, text: &str, heartbeat: i64) -> Result<String> {
         let channel = channel_name(channel).ok_or(BAD_CHANNEL)?;
         if text.trim().is_empty() {
             return Err("the message is empty".into());
         }
         let origin = channel_name(origin).unwrap_or_default();
         let agents = self.agents()?;
-        // An agent cannot wake itself up, except in another channel, where it is another session.
-        let myself = if origin == channel { sender } else { "" };
+        // An agent cannot wake itself up, except with a heartbeat, or in another channel, where it is another session.
+        let myself = if origin == channel && heartbeat == 0 { sender } else { "" };
         let (known, unknown): (Vec<_>, Vec<_>) = tags(text)
             .into_iter()
             .filter(|t| t != myself && t != USER)
             .partition(|t| agents.iter().any(|a| a.slug == *t));
-        let id = self.store.post(&channel, &origin, sender, text, &known)?;
+        let (sender, text, created_at) = (sender.into(), text.into(), String::new());
+        let id = self.store.post(&channel, &Message { id: 0, sender, text, created_at, origin, heartbeat }, &known)?;
         let _ = self.wake.send(());
         self.change();
         let mut said = format!("Message {id} posted in #{channel}.");
@@ -476,8 +533,9 @@ fn input(session: &Session, note: &str, messages: &[Message]) -> String {
     }
     for m in messages {
         let from = if m.origin == *channel { String::new() } else { format!(", who is in #{},", m.origin) };
+        let by = if m.heartbeat == 0 { "" } else { "the heartbeat of " };
         parts.push(format!(
-            "[Message {} in #{channel} from @{}{from} to you, @{}]\n{}",
+            "[Message {} in #{channel} from {by}@{}{from} to you, @{}]\n{}",
             m.id, m.sender, agent.slug, m.text
         ));
     }
@@ -521,6 +579,10 @@ mod tests {
         store
     }
 
+    fn message(origin: &str, sender: &str, text: &str) -> Message {
+        Message { origin: origin.into(), sender: sender.into(), text: text.into(), ..Message::default() }
+    }
+
     fn louis() -> [String; 1] {
         ["louis".into()]
     }
@@ -542,11 +604,11 @@ mod tests {
     #[test]
     fn a_busy_session_gets_its_waiting_messages_together() {
         let s = store();
-        s.post(GENERAL, GENERAL, USER, "one", &louis()).unwrap();
+        s.post(GENERAL, &message(GENERAL, USER, "one"), &louis()).unwrap();
         let (session, messages) = s.claim().unwrap().unwrap();
         assert_eq!(messages.len(), 1);
-        s.post(GENERAL, GENERAL, "marie", "two", &louis()).unwrap();
-        s.post(GENERAL, GENERAL, "marie", "three", &louis()).unwrap();
+        s.post(GENERAL, &message(GENERAL, "marie", "two"), &louis()).unwrap();
+        s.post(GENERAL, &message(GENERAL, "marie", "three"), &louis()).unwrap();
         assert!(s.claim().unwrap().is_none(), "louis is working");
         s.finish(&session, true).unwrap();
         assert_eq!(s.claim().unwrap().unwrap().1.len(), 2);
@@ -556,8 +618,8 @@ mod tests {
     #[test]
     fn an_agent_has_a_separate_session_in_each_channel() {
         let s = store();
-        s.post(GENERAL, GENERAL, USER, "one", &louis()).unwrap();
-        s.post("invoices", "invoices", USER, "two", &louis()).unwrap();
+        s.post(GENERAL, &message(GENERAL, USER, "one"), &louis()).unwrap();
+        s.post("invoices", &message("invoices", USER, "two"), &louis()).unwrap();
         let (general, _) = s.claim().unwrap().unwrap();
         let (invoices, messages) = s.claim().unwrap().unwrap();
         assert_eq!((general.channel.as_str(), invoices.channel.as_str()), (GENERAL, "invoices"));
@@ -573,7 +635,7 @@ mod tests {
         assert!(s.reset("louis", "invoices").unwrap());
         assert!(s.entries("louis", "invoices", 0).unwrap().is_empty());
         assert_eq!(s.messages("invoices", 0).unwrap().len(), 1);
-        s.post(GENERAL, GENERAL, USER, "three", &louis()).unwrap();
+        s.post(GENERAL, &message(GENERAL, USER, "three"), &louis()).unwrap();
         assert_eq!(s.claim().unwrap().unwrap().0.id.as_deref(), Some("g"), "the other session goes on");
     }
 
@@ -597,10 +659,39 @@ mod tests {
     }
 
     #[test]
+    fn a_heartbeat_posts_when_it_is_time_and_wakes_who_set_it() {
+        let folder = std::env::temp_dir().join(format!("athen-{}", new_epoch()));
+        let a = Athen::open(&folder, 0).unwrap();
+        a.set_paused(true);
+        a.store.add_agent(&Agent { slug: "louis".into(), ..Agent::default() }).unwrap();
+        assert!(a.add_heartbeat("nowhere", USER, "* * * * *", "x").is_err());
+        assert!(a.add_heartbeat(GENERAL, USER, "every day", "x").is_err());
+        assert!(a.add_heartbeat(GENERAL, USER, "* * * * *", " ").is_err());
+        assert_eq!(
+            a.add_heartbeat("#general", "louis", "0 7 * * *", "@louis look").unwrap(),
+            "Heartbeat 1 is set in #general."
+        );
+        a.post_heartbeats([1, 7, 5, 1, 2]).unwrap();
+        assert!(a.messages(GENERAL).unwrap().is_empty(), "not yet");
+        a.post_heartbeats([0, 7, 5, 1, 2]).unwrap();
+        let (session, messages) = a.store.claim().unwrap().expect("louis wakes himself up");
+        assert_eq!((session.agent.slug.as_str(), messages[0].heartbeat), ("louis", 1));
+        let text = input(&session, "", &messages);
+        assert!(text.ends_with("[Message 1 in #general from the heartbeat of @louis to you, @louis]\n@louis look"));
+        a.stop_heartbeat(1).unwrap();
+        assert!(a.stop_heartbeat(1).is_err());
+        a.post_heartbeats([0, 7, 5, 1, 2]).unwrap();
+        assert_eq!(a.messages(GENERAL).unwrap().len(), 1);
+        // The id of a heartbeat that is stopped is never given again.
+        assert!(a.add_heartbeat(GENERAL, USER, "0 7 * * *", "x").unwrap().starts_with("Heartbeat 2"));
+        a.close();
+    }
+
+    #[test]
     fn a_compacted_session_gets_its_profile_once() {
         let s = store();
         let next = || {
-            s.post(GENERAL, GENERAL, USER, "go", &louis()).unwrap();
+            s.post(GENERAL, &message(GENERAL, USER, "go"), &louis()).unwrap();
             let session = s.claim().unwrap().unwrap().0;
             s.finish(&session, true).unwrap();
             session
@@ -632,6 +723,7 @@ mod tests {
             text: "Hi".into(),
             created_at: String::new(),
             origin: GENERAL.into(),
+            heartbeat: 0,
         }];
         let message = "[Message 7 in #general from @user to you, @louis]\nHi";
         assert_eq!(input(&s, "", &m), format!("You are louis.\n\nBe brief.\n\n{message}"));

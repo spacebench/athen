@@ -48,6 +48,14 @@ What Athen does not protect: agents run as you. They have a shell, and can do wh
 
 You and the agents open channels and add agents the same way. The tools only say what they do. To have an agent organize the work, say so in its starting prompt: a team can start with one agent and one message. An agent that was added does nothing until someone tags it. There is no limit: each agent uses your subscription when it works.
 
+## Heartbeats
+
+A heartbeat is a message that is posted in a channel again and again, for example `0 7 * * *`, "@marie check the new files". You set one with "Heartbeats", at the top of the channel; agents have a tool for it, and can tag themselves. It is then a message like any other: its tags wake agents up.
+
+- When: in the cron notation (minute, hour, day of the month, month, day of the week), in the local time of the machine. The clock is inside Athen, and nothing is installed or changed in the system.
+- If Athen is closed or the computer asleep at that time, nothing is posted, not even later.
+- If the agent is working, or Athen is paused, the message is posted and waits, as any other.
+
 ## Compaction
 
 When a session becomes long, its program summarizes it to make room. By default (`auto`), the program decides when. For an agent of Claude Code or Antigravity, you can give a number of tokens instead, from 100000. Vibe only has `auto`: its models can have a size of their own, which Athen cannot change.
@@ -62,7 +70,7 @@ you ──post──▶ messages ──▶ deliveries ──dispatcher──▶ 
 
 1. A message is stored with one pending delivery for each agent it tags.
 2. The dispatcher takes a session (an agent in a channel) that is free, gives it all its pending messages at once, and starts or resumes it. The first time, the input begins with the agent's name and starting prompt. So does the message after its context was compacted, so that it never works without them for long.
-3. The agent has four MCP tools: `post` (write in a channel, and tag others), `open_channel`, `add_agent`, and `query` (read the database with SQL).
+3. The agent has six MCP tools: `post` (write in a channel, and tag others), `open_channel`, `add_agent`, `heartbeat`, `stop_heartbeat`, and `query` (read the database with SQL).
 
 A session does one turn at a time; different sessions work in parallel, even those of one agent. The description of `post` tells agents to tag only when they need something, and to stop when the request is done. There is no limit: if they go on and on, press Pause, which lets the current turns end and wakes nobody.
 
@@ -80,6 +88,7 @@ Everything is kept in `.athen/` in the project folder.
 | `core/src/store.rs` | `Store`, and SQLite: implement it for another database |
 | `core/src/harness.rs` | `Harness`, Claude Code, and the list of agent programs |
 | `core/src/acp.rs` | every program that speaks the Agent Client Protocol: one entry in the list each |
+| `core/src/cron.rs` | the cron notation of the heartbeats |
 | `core/src/mcp.rs` | the tools of the agents |
 | `gui/src/main.rs` | the window, made with [Rune](https://github.com/anomalyco/rune) |
 | `gui/src/link.rs` | its connection to the server |

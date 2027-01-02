@@ -1,6 +1,6 @@
 //! Where everything is kept. All the SQL of the project is in this file: to support another
 //! database (PostgreSQL...), implement `Store` for it.
-use crate::{Agent, Entry, Message, Result, Session};
+use crate::{Agent, Entry, Heartbeat, Message, Result, Session};
 use rusqlite::{Connection, OpenFlags, limits::Limit, params, types::ValueRef};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -14,14 +14,22 @@ pub trait Store: Send + Sync {
     fn add_agent(&self, agent: &Agent) -> Result<()>;
     fn agents(&self) -> Result<Vec<Agent>>;
 
-    /// Add a message to a channel, which is created if needed, written from `origin`, with one pending delivery per recipient.
-    fn post(&self, channel: &str, origin: &str, sender: &str, text: &str, recipients: &[String]) -> Result<i64>;
+    /// Add a message to a channel, which is created if needed, with one pending delivery per recipient. It
+    /// takes its sender, its text, its origin and its heartbeat from `m`, and gives its id.
+    fn post(&self, channel: &str, m: &Message, recipients: &[String]) -> Result<i64>;
     /// The messages of a channel after the one with this id.
     fn messages(&self, channel: &str, after: i64) -> Result<Vec<Message>>;
     /// Add a channel, if it does not exist.
     fn add_channel(&self, name: &str) -> Result<()>;
     /// Oldest first: 'general', then the others.
     fn channels(&self) -> Result<Vec<String>>;
+    /// Add a heartbeat, and give its id: the one it has here does not count.
+    fn add_heartbeat(&self, h: &Heartbeat) -> Result<i64>;
+    /// False if there is none with this id.
+    fn stop_heartbeat(&self, id: i64) -> Result<bool>;
+    fn heartbeats(&self) -> Result<Vec<Heartbeat>>;
+    /// The local time of this minute, counted since 1970: minute, hour, day, month, day of the week.
+    fn local_time(&self, minute: u64) -> Result<[u32; 5]>;
 
     /// Take every pending message of one session that is not already working.
     fn claim(&self) -> Result<Option<(Session, Vec<Message>)>>;
@@ -63,7 +71,15 @@ CREATE TABLE IF NOT EXISTS messages (
   origin TEXT NOT NULL DEFAULT '', -- the channel its sender was working in
   sender TEXT NOT NULL,         -- an agent's slug, or 'user' for the human
   text TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  heartbeat INTEGER NOT NULL DEFAULT 0 -- the heartbeat that posted it, or 0
+);
+CREATE TABLE IF NOT EXISTS heartbeats ( -- messages posted again and again
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel TEXT NOT NULL,
+  sender TEXT NOT NULL,         -- who set it
+  cron TEXT NOT NULL,           -- when, in local time
+  text TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS deliveries ( -- one row per agent tagged in a message
   message_id INTEGER NOT NULL REFERENCES messages(id),
@@ -133,6 +149,9 @@ impl Sqlite {
         if db.prepare("SELECT refresh FROM sessions").is_err() {
             db.execute_batch("ALTER TABLE sessions ADD COLUMN refresh TEXT NOT NULL DEFAULT ''")?;
         }
+        if db.prepare("SELECT heartbeat FROM messages").is_err() {
+            db.execute_batch("ALTER TABLE messages ADD COLUMN heartbeat INTEGER NOT NULL DEFAULT 0")?;
+        }
         if db.prepare("SELECT compaction FROM agents").is_err() {
             db.execute_batch("ALTER TABLE agents ADD COLUMN compaction TEXT NOT NULL DEFAULT 'auto'")?;
         }
@@ -156,7 +175,14 @@ fn agent(r: &rusqlite::Row) -> rusqlite::Result<Agent> {
 }
 
 fn message(r: &rusqlite::Row) -> rusqlite::Result<Message> {
-    Ok(Message { id: r.get(0)?, sender: r.get(1)?, text: r.get(2)?, created_at: r.get(3)?, origin: r.get(4)? })
+    Ok(Message {
+        id: r.get(0)?,
+        sender: r.get(1)?,
+        text: r.get(2)?,
+        created_at: r.get(3)?,
+        origin: r.get(4)?,
+        heartbeat: r.get(5)?,
+    })
 }
 
 impl Store for Sqlite {
@@ -213,13 +239,13 @@ impl Store for Sqlite {
         Ok(stmt.query_map([], |r| agent(r))?.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn post(&self, channel: &str, origin: &str, sender: &str, text: &str, recipients: &[String]) -> Result<i64> {
+    fn post(&self, channel: &str, m: &Message, recipients: &[String]) -> Result<i64> {
         let mut db = self.db();
         let tx = db.transaction()?;
         tx.execute("INSERT OR IGNORE INTO channels (name) VALUES (?)", [channel])?;
         tx.execute(
-            "INSERT INTO messages (channel, origin, sender, text) VALUES (?, ?, ?, ?)",
-            [channel, origin, sender, text],
+            "INSERT INTO messages (channel, origin, sender, text, heartbeat) VALUES (?, ?, ?, ?, ?)",
+            params![channel, m.origin, m.sender, m.text, m.heartbeat],
         )?;
         let id = tx.last_insert_rowid();
         for slug in recipients {
@@ -232,7 +258,7 @@ impl Store for Sqlite {
     fn messages(&self, channel: &str, after: i64) -> Result<Vec<Message>> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT id, sender, text, created_at, origin FROM messages WHERE channel = ? AND id > ? ORDER BY id",
+            "SELECT id, sender, text, created_at, origin, heartbeat FROM messages WHERE channel = ? AND id > ? ORDER BY id",
         )?;
         Ok(stmt.query_map(params![channel, after], message)?.collect::<rusqlite::Result<_>>()?)
     }
@@ -246,6 +272,35 @@ impl Store for Sqlite {
         let db = self.db();
         let mut stmt = db.prepare("SELECT name FROM channels ORDER BY id")?;
         Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn add_heartbeat(&self, h: &Heartbeat) -> Result<i64> {
+        let db = self.db();
+        db.execute(
+            "INSERT INTO heartbeats (channel, sender, cron, text) VALUES (?, ?, ?, ?)",
+            [&h.channel, &h.sender, &h.cron, &h.text],
+        )?;
+        Ok(db.last_insert_rowid())
+    }
+
+    fn stop_heartbeat(&self, id: i64) -> Result<bool> {
+        Ok(self.db().execute("DELETE FROM heartbeats WHERE id = ?", [id])? > 0)
+    }
+
+    fn heartbeats(&self) -> Result<Vec<Heartbeat>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT id, channel, sender, cron, text FROM heartbeats ORDER BY id")?;
+        let heartbeat = |r: &rusqlite::Row| {
+            Ok(Heartbeat { id: r.get(0)?, channel: r.get(1)?, sender: r.get(2)?, cron: r.get(3)?, text: r.get(4)? })
+        };
+        Ok(stmt.query_map([], heartbeat)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn local_time(&self, minute: u64) -> Result<[u32; 5]> {
+        let sql = "SELECT strftime('%M %H %d %m %w', ?, 'unixepoch', 'localtime')";
+        let text: String = self.db().query_row(sql, [minute as i64 * 60], |r| r.get(0))?;
+        let mut parts = text.split(' ').map(|n| n.parse().unwrap_or_default());
+        Ok(std::array::from_fn(|_| parts.next().unwrap_or_default()))
     }
 
     fn claim(&self) -> Result<Option<(Session, Vec<Message>)>> {
@@ -274,7 +329,7 @@ impl Store for Sqlite {
         let key = [&session.agent.slug, &session.channel];
         let messages = tx
             .prepare(&format!(
-                "SELECT id, sender, text, created_at, origin FROM {ALL}
+                "SELECT id, sender, text, created_at, origin, heartbeat FROM {ALL}
              WHERE agent = ? AND channel = ? AND status = 'pending' ORDER BY id"
             ))?
             .query_map(key, message)?

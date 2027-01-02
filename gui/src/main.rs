@@ -11,7 +11,7 @@
 mod link;
 mod server;
 
-use athen_api::{AUTO, Action, Agent, Choice, Choices, Entry, GENERAL, Look, Problem, View};
+use athen_api::{AUTO, Action, Agent, Choice, Choices, Entry, GENERAL, Heartbeat, Look, Problem, View};
 use link::Link;
 use rune::{
     App, AppHandle, AppSpec, Color, Cx, El, PopupMenuRequest, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text,
@@ -80,8 +80,18 @@ struct State {
     /// The right-click menu (Copy, Paste...), where the system does not draw it: on Linux.
     menu: Option<PopupMenuRequest>,
     form: Option<Form>,
+    /// The panel with the heartbeats of the channel, where a new one is written.
+    heartbeats: Option<Beat>,
     /// The form's menus: harness, model, effort.
     menus: [SelectState; 3],
+}
+
+/// The new heartbeat being written.
+#[derive(Default)]
+struct Beat {
+    cron: TextEdit,
+    text: TextEdit,
+    error: Option<String>,
 }
 
 /// The new agent being written.
@@ -218,6 +228,19 @@ impl State {
         });
     }
 
+    fn add_heartbeat(&mut self) {
+        let (Some(shown), Some(beat)) = (self.shown(), &self.heartbeats) else { return };
+        let (channel, cron, text) = (shown.channel.clone(), beat.cron.text.clone(), beat.text.text.clone());
+        self.act(Action::AddHeartbeat { channel, cron, text }, |s, answer| {
+            if let Some(beat) = &mut s.heartbeats {
+                match answer {
+                    Ok(_) => *beat = Beat::default(),
+                    Err(e) => beat.error = Some(e),
+                }
+            }
+        });
+    }
+
     /// The agent programs that work where the server is.
     fn harnesses(&self) -> impl Iterator<Item = (&str, &Choices)> {
         let programs = self.shown().map(|s| s.programs.as_slice()).unwrap_or_default();
@@ -283,6 +306,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(form) = &s.form {
         form_dialog(s, form, k, dark, &mut layer);
+    }
+    if let Some(beat) = &s.heartbeats {
+        heartbeats_dialog(beat, snap, k, dark, &mut layer);
     }
     if let (true, Some(project)) = (s.server, &s.project) {
         server_dialog(&project.link, k, &mut layer);
@@ -475,6 +501,16 @@ fn channel(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
         .child(text(format!("# {}", snap.channel)).font(k.ty.body_medium).color(k.c.text_base))
         .child(text(status).font(k.ty.small).color(k.c.warning.fg).grow(1.0).truncate())
         .child(
+            Button::new(match snap.heartbeats.iter().filter(|h| h.channel == snap.channel).count() {
+                0 => "Heartbeats".to_string(),
+                n => format!("Heartbeats ({n})"),
+            })
+            .variant(ButtonVariant::GhostMuted)
+            .on_press(|s: &mut State| s.heartbeats = Some(Beat::default()))
+            .build(k)
+            .key("heartbeats"),
+        )
+        .child(
             Button::new(if pause { "Resume" } else { "Pause" })
                 .variant(if pause { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
                 .on_press(move |s: &mut State| s.act(Action::Pause(!pause), |_, _| {}))
@@ -513,6 +549,7 @@ fn channel(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
                             (m.origin != snap.channel)
                                 .then(|| text(format!("from #{}", m.origin)).font(k.ty.small).color(k.c.text_accent)),
                         )
+                        .children((m.heartbeat != 0).then(|| text("heartbeat").font(k.ty.small).color(k.c.text_accent)))
                         .child(text(format!("{} · {time} UTC", m.id)).font(k.ty.small).color(k.c.text_faint)),
                 )
                 .child(Markdown::new(m.text.clone()).hard_breaks(true).selectable(true).build(k).w_full()),
@@ -677,6 +714,89 @@ fn long(id: i64, source: &str, unfolded: bool, k: &Kit) -> El {
     all
 }
 
+/// The heartbeats of a channel, and the form for a new one.
+fn heartbeats_dialog(beat: &Beat, snap: &Shown, k: &Kit, dark: bool, layer: &mut Vec<El>) {
+    let line = |h: &Heartbeat| {
+        let id = h.id;
+        let head = row()
+            .gap(8.0)
+            .items_center()
+            .child(text(h.cron.clone()).font(k.ty.mono).color(k.c.text_base))
+            .child(text(format!("@{}", h.sender)).font(k.ty.small).color(hue(&h.sender, dark)));
+        let stop = Button::new("Stop").on_press(move |s: &mut State| {
+            s.act(Action::StopHeartbeat(id), |s, answer| {
+                if let (Some(beat), Err(e)) = (&mut s.heartbeats, answer) {
+                    beat.error = Some(e);
+                }
+            });
+        });
+        row()
+            .key(format!("heartbeat-{id}"))
+            .w_full()
+            .gap(12.0)
+            .items_center()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(head)
+                    .child(text(h.text.clone()).font(k.ty.ui).color(k.c.text_muted).w_full().wrap()),
+            )
+            .child(stop.build(k).key(format!("stop-{id}")))
+    };
+    let here = snap.heartbeats.iter().filter(|h| h.channel == snap.channel);
+    let list = col()
+        .key("heartbeat-list")
+        .w_full()
+        .max_h(240.0)
+        .gap(12.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .children(here.map(line));
+    let cron = TextInput::new(&beat.cron)
+        .label("When")
+        .placeholder("0 7 * * *")
+        .width(None)
+        .on_edit_opt(|s: &mut State| s.heartbeats.as_mut().map(|b| &mut b.cron))
+        .on_submit(|s: &mut State, _: &mut Tx| s.add_heartbeat())
+        .build(k)
+        .key("cron");
+    let message = TextArea::new(&beat.text)
+        .label("Message")
+        .placeholder("@name to wake an agent")
+        .rows(3)
+        .width(None)
+        .on_edit_opt(|s: &mut State| s.heartbeats.as_mut().map(|b| &mut b.text))
+        .return_inserts_newline(true)
+        .build(k)
+        .key("beat-text");
+    let when = "When: minute, hour, day, month, day of the week (cron, local time)";
+    Dialog::new("heartbeats-panel", format!("Heartbeats of #{}", snap.channel))
+        .open(true)
+        .width(520.0)
+        .fit()
+        .body_padded(true)
+        .on_close(|s: &mut State| s.heartbeats = None)
+        .child(
+            col()
+                .w_full()
+                .gap(16.0)
+                .child(list)
+                .child(Field::new().label(when).control(cron).error_opt(beat.error.clone()).build(k))
+                .child(Field::new().label("Message").control(message).build(k)),
+        )
+        .footer(
+            row().w_full().justify_end().child(
+                Button::new("Add")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(|s: &mut State| s.add_heartbeat())
+                    .build(k)
+                    .key("add-heartbeat"),
+            ),
+        )
+        .build(k, layer);
+}
+
 fn server_dialog(link: &Link, k: &Kit, layer: &mut Vec<El>) {
     let line = |label: &str, value: &str| {
         let copied = value.to_string();
@@ -837,6 +957,7 @@ fn main() {
             notice: String::new(),
             menu: None,
             form: None,
+            heartbeats: None,
             menus: Default::default(),
         };
         if let Some(place) = rune::extra_args().first() {
