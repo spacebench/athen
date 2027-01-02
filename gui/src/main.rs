@@ -6,7 +6,7 @@
 
 use athen_core::{Agent, Athen, Entry, GENERAL, Message, Result, USER, channel_name, harness};
 use rune::{App, AppHandle, AppSpec, Color, Cx, El, FileDialogOptions, PopupMenuRequest, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text};
-use rune_kit::{Button, ButtonVariant, Dialog, Field, Kit, Markdown, Menu, Select, SelectAppearance, SelectState, TextArea, TextInput};
+use rune_kit::{Button, ButtonVariant, Dialog, Field, Kit, Markdown, Menu, Select, SelectAppearance, SelectOption, SelectState, TextArea, TextInput};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
@@ -105,8 +105,9 @@ impl Project {
 struct State {
     handle: AppHandle<State>,
     project: Option<Project>,
-    /// Why agents cannot run on this computer, if so.
-    problem: Option<harness::Problem>,
+    /// The harnesses that work on this computer, and what they offer; why the others do not.
+    harnesses: Vec<(&'static str, harness::Choices)>,
+    problems: Vec<(&'static str, harness::Problem)>,
     /// Its command was just copied.
     copied: bool,
     /// The long tool entries shown in full.
@@ -128,24 +129,31 @@ struct State {
 struct Form {
     slug: TextEdit,
     prompt: TextEdit,
-    harness: &'static dyn harness::Harness,
+    harness: &'static str,
     model: String,
     effort: String,
     error: Option<String>,
 }
 
 impl Form {
-    fn new(harness: &'static dyn harness::Harness) -> Self {
+    fn new() -> Self {
         let mut slug = TextEdit::new("");
         slug.focused = true;
         Self {
             slug,
             prompt: TextEdit::new(""),
-            harness,
-            model: harness.models()[0].into(),
-            effort: harness.efforts()[0].into(),
+            harness: "",
+            model: String::new(),
+            effort: String::new(),
             error: None,
         }
+    }
+
+    fn choose(&mut self, harness: &'static str, choices: &harness::Choices) {
+        let first = |list: &[harness::Choice]| list.first().map(|c| c.value.clone()).unwrap_or_default();
+        self.harness = harness;
+        self.model = first(&choices.models);
+        self.effort = first(&choices.efforts);
     }
 }
 
@@ -206,11 +214,25 @@ impl State {
         }
     }
 
+    fn new_agent(&mut self) {
+        let mut form = Form::new();
+        if let Some((name, choices)) = self.harnesses.first() {
+            form.choose(name, choices);
+        }
+        self.form = Some(form);
+    }
+
+    /// The problem that matters here: of an agent of the project, or Claude's when nothing works.
+    fn problem(&self) -> Option<&harness::Problem> {
+        let used = |name: &str| self.project.as_ref().is_some_and(|p| p.snap.agents.iter().any(|a| a.harness == name));
+        self.problems.iter().find(|(name, _)| used(name) || (*name == "claude" && self.harnesses.is_empty())).map(|(_, p)| p)
+    }
+
     fn add_agent(&mut self) {
         let (Some(project), Some(form)) = (&self.project, &mut self.form) else { return };
         let agent = Agent {
             slug: form.slug.text.trim().trim_start_matches('@').to_lowercase(),
-            harness: form.harness.name().into(),
+            harness: form.harness.into(),
             model: form.model.clone(),
             effort: form.effort.clone(),
             prompt: form.prompt.text.trim().into(),
@@ -262,7 +284,7 @@ fn start(s: &State, k: &Kit) -> El {
         .child(text("Choose the folder your agents will work in, or create a new one.")
             .font(k.ty.ui).color(k.c.text_muted))
         .child(Button::new("Open a folder").variant(ButtonVariant::Contrast).on_press(open).build(k).key("open"))
-        .children(s.problem.as_ref().map(|p| problem(p, s.copied, k)))
+        .children(s.problem().map(|p| problem(p, s.copied, k)))
         .child(text(s.notice.clone()).font(k.ty.small).color(k.c.danger.fg).max_w(600.0).wrap())
 }
 
@@ -318,15 +340,15 @@ fn sidebar(s: &State, project: &Project, k: &Kit, dark: bool) -> El {
         .child(text(project.name.clone()).font(k.ty.body_medium).color(k.c.text_base).px(8.0).truncate())
         .child(title("Agents"))
         .child(agents)
-        .child(Button::new("Add an agent").variant(ButtonVariant::Neutral)
-            .on_press(|s: &mut State| s.form = Some(Form::new(harness::HARNESSES[0]))).build(k).key("add-agent"))
+        .child(Button::new("Add an agent").variant(ButtonVariant::Neutral).disabled(s.harnesses.is_empty())
+            .on_press(|s: &mut State| s.new_agent()).build(k).key("add-agent"))
         .child(title("Channels").pt(8.0))
         .child(channels)
         .child(new)
 }
 
 fn channel(s: &State, snap: &Snapshot, k: &Kit, dark: bool) -> El {
-    let status = if let Some(problem) = &s.problem {
+    let status = if let Some(problem) = s.problem() {
         problem.title
     } else if snap.paused {
         "Paused: nobody is woken up"
@@ -408,6 +430,12 @@ fn entry(e: &Entry, unfolded: bool, k: &Kit) -> El {
                 .child(text(name).font(k.ty.small_medium).color(k.c.text_muted))
                 .child(long(e.id, &args, unfolded, k)),
         },
+        "refused" => {
+            let (name, args) = e.tool();
+            card("Athen said no", k.c.warning.fg)
+                .child(words("The agent asked to do this. It was not judged safe, and nobody is there to approve it."))
+                .child(long(e.id, &format!("{name}\n{args}"), unfolded, k))
+        }
         "tool_result" => col().pl(22.0).pr(10.0).child(long(e.id, &e.text, unfolded, k)),
         _ => card("Error", k.c.danger.fg).child(words(&e.text)),
     }
@@ -434,23 +462,29 @@ fn long(id: i64, source: &str, unfolded: bool, k: &Kit) -> El {
 fn form_dialog(s: &State, form: &Form, k: &Kit, dark: bool, layer: &mut Vec<El>) {
     // The menus open above the dialog, so they are added to the layer after it.
     let mut menus = vec![];
-    let names: Vec<_> = harness::HARNESSES.iter().map(|h| h.name()).collect();
-    let mut select = |i: usize, label: &str, options: &[&str], current: &str, set: fn(&mut Form, &str)| {
-        let select = Select::new(format!("select-{i}"), options).label(label).current(Some(current))
+    let mut select = |i: usize, label: &str, options: Vec<SelectOption>, current: &str, set: fn(&mut State, &str)| {
+        let select = Select::options(format!("select-{i}"), &options).label(label).current(Some(current))
             .appearance(SelectAppearance::Field).fill().surface_fill(raised(dark))
             .open_state(&s.menus[i], move |s: &mut State| &mut s.menus[i])
-            .on_choose(move |s: &mut State, v: &str, _: &mut Tx| if let Some(f) = &mut s.form { set(f, v) })
+            .on_choose(move |s: &mut State, v: &str, _: &mut Tx| set(s, v))
             .build(k, &mut menus);
         Field::new().label(label).control(select).build(k).grow(1.0)
     };
+    let choices = s.harnesses.iter().find(|(name, _)| *name == form.harness).map(|(_, c)| c);
+    let options = |list: Option<&Vec<harness::Choice>>| list.into_iter().flatten()
+        .map(|c| SelectOption::new(c.value.clone(), c.label.clone())).collect();
+    let names = s.harnesses.iter().map(|(name, _)| SelectOption::new(*name, *name)).collect();
     let choices = row().w_full().gap(12.0)
-        .child(select(0, "Harness", &names, form.harness.name(), |f, v| if let Some(h) = harness::find(v) {
-            f.harness = h;
-            f.model = h.models()[0].into();
-            f.effort = h.efforts()[0].into();
+        .child(select(0, "Harness", names, form.harness, |s, v| {
+            let chosen = s.harnesses.iter().find(|(name, _)| *name == v);
+            if let (Some(f), Some((name, choices))) = (&mut s.form, chosen) {
+                f.choose(name, choices);
+            }
         }))
-        .child(select(1, "Model", form.harness.models(), &form.model, |f, v| f.model = v.into()))
-        .child(select(2, "Effort", form.harness.efforts(), &form.effort, |f, v| f.effort = v.into()));
+        .child(select(1, "Model", options(choices.map(|c| &c.models)), &form.model,
+                      |s, v| if let Some(f) = &mut s.form { f.model = v.into() }))
+        .child(select(2, "Effort", options(choices.map(|c| &c.efforts)), &form.effort,
+                      |s, v| if let Some(f) = &mut s.form { f.effort = v.into() }));
     let slug = TextInput::new(&form.slug).placeholder("louis").width(None)
         .on_edit_opt(|s: &mut State| s.form.as_mut().map(|f| &mut f.slug))
         .on_submit(|s: &mut State, _: &mut Tx| s.add_agent()).build(k).key("name");
@@ -488,21 +522,31 @@ fn main() {
                 let slug = s.project.as_ref().and_then(|p| p.snap.agents.first()).map(|a| a.slug.clone());
                 s.select(slug);
             }),
-            ("new-agent", |s| s.form = Some(Form::new(harness::HARNESSES[0]))),
+            ("new-agent", |s| s.new_agent()),
         ],
         ..AppSpec::new("Athen", (1180.0, 760.0), || unreachable!(), view)
     });
     let handle = app.handle();
-    let checked = app.handle();
-    std::thread::spawn(move || {
-        let problem = harness::HARNESSES.iter().find_map(|h| h.check().err());
-        checked.update(move |s, _| s.problem = problem);
-    });
+    // Each harness answers in its own time: Claude at once, the others after a few seconds.
+    for h in harness::HARNESSES {
+        let checked = app.handle();
+        std::thread::spawn(move || {
+            let answer = h.check();
+            checked.update(move |s, _| match answer {
+                Ok(choices) => {
+                    s.harnesses.push((h.name(), choices));
+                    s.harnesses.sort_by_key(|(name, _)| harness::HARNESSES.iter().position(|h| h.name() == *name));
+                }
+                Err(problem) => s.problems.push((h.name(), problem)),
+            });
+        });
+    }
     app.init(move || {
         let mut state = State {
             handle,
             project: None,
-            problem: None,
+            harnesses: vec![],
+            problems: vec![],
             copied: false,
             unfolded: HashSet::new(),
             resetting: None,

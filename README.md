@@ -3,7 +3,8 @@
 A minimal multi-agent system: agents that tag each other on a message bus. There is no magic in
 it, only contexts: **an agent in a channel is a session, and a tag wakes it up.**
 
-- An **agent** is a name, a harness (Claude Code), a model, an effort and a starting prompt.
+- An **agent** is a name, a harness (Claude Code, Antigravity or Mistral Vibe), a model, an effort
+  and a starting prompt. One team can mix them.
 - A **channel** is a name on a message. `general` is always there; a new subject is a new channel.
 - A **tag**, `@louis`, wakes Louis up in the channel of the message. He has a separate session in
   each channel, which begins with his starting prompt and only knows what happened there.
@@ -13,6 +14,9 @@ it, only contexts: **an agent in a channel is a session, and a tag wakes it up.*
 
 You need Rust and the [Claude Code](https://claude.com/claude-code) command line, logged in:
 `claude` must be in your `PATH` (on Windows, as `claude.exe`). Claude Desktop does not install it.
+
+Antigravity (`agy`) and Mistral Vibe (`vibe-acp`) are optional: they appear in the form a few
+seconds after the start, if they are installed and logged in. One of the three is enough.
 
 ```bash
 cargo run -p athen-gui
@@ -33,7 +37,7 @@ cargo build --release -p athen-gui
 ## How it works
 
 ```
-you ──post──▶ messages ──▶ deliveries ──dispatcher──▶ claude -p --resume <session>
+you ──post──▶ messages ──▶ deliveries ──dispatcher──▶ the agent's session
                  ▲          (one per tag)                        │
                  └──────────────── MCP: post, query ◀────────────┘
 ```
@@ -47,13 +51,16 @@ you ──post──▶ messages ──▶ deliveries ──dispatcher──▶ 
 
 A session does one turn at a time; different sessions work in parallel, even those of one agent. 
 Two things keep agents from answering each other forever. The description of `post` tells them
-to tag only when they need something, and to thank or conclude without the @. And after 30
+to tag only when they need something, to conclude without the @, and to stop when the request is
+done. And after 30
 wake-ups in a channel without a message from you, they stop waking each other there
 (`MAX_WAKEUPS`).
 
-All agents work in the project folder. They have Claude Code's tools in auto mode: its
-classifier checks their actions, and what it blocks is refused. Two things are removed: your own
-MCP servers, and Claude Code's `SendMessage` and `ListAgents`, which reach your other sessions.
+All agents work in the project folder, each in the safe automatic mode of its program (`auto`, or
+`smart-approve` for Vibe): it runs what it judges safe. When Antigravity or Vibe asks for the
+rest, nobody is there to approve, so Athen says no, and the session shows it. Athen's own two
+tools are always allowed. With Claude Code, two things are removed: your own MCP servers, and
+`SendMessage` and `ListAgents`, which reach your other sessions.
 What is private is not secret: an agent can read every session in the database.
 
 Everything is kept in `.athen/` in the project folder.
@@ -64,7 +71,8 @@ Everything is kept in `.athen/` in the project folder.
 | --- | --- |
 | `core/src/lib.rs` | `Athen`: the actions, the dispatcher, a session's turn |
 | `core/src/store.rs` | `Store`, and SQLite: implement it for another database |
-| `core/src/harness.rs` | `Harness`, and Claude Code: implement it for another agent program |
+| `core/src/harness.rs` | `Harness`, Claude Code, and the list of agent programs |
+| `core/src/acp.rs` | every program that speaks the Agent Client Protocol: one entry in the list each |
 | `core/src/mcp.rs` | the MCP server |
 | `gui/src/main.rs` | the window, made with [Rune](https://github.com/anomalyco/rune) |
 

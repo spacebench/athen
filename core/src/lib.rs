@@ -2,19 +2,21 @@
 //!
 //! `Athen` is the whole system behind a few actions (`add_agent`, `post`, `set_paused`...).
 //! An interface (GUI, web, command line) only calls these.
+mod acp;
 pub mod harness;
 mod mcp;
 mod store;
 
-use harness::Event;
+use harness::{Event, Turn};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 pub use store::{Sqlite, Store};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -248,66 +250,76 @@ impl Athen {
     /// One turn of a session: give it its messages, record what it does, wait for the end.
     fn turn(&self, session: &Session, messages: &[Message]) -> Result<()> {
         let harness = harness::find(&session.agent.harness).ok_or("unknown harness")?;
-        let input = input(session, messages);
+        let input = input(session, harness.note(), messages);
         self.store.add_entry(session, "input", &input)?;
 
         let token = uuid::Uuid::new_v4().to_string();
         self.tokens.lock().unwrap().insert(token.clone(), (session.agent.slug.clone(), session.channel.clone()));
-        let mut command = harness.command(session, &self.folder.join(".athen"), &self.url, &token)?;
-        let mut child = harness::hidden(&mut command)
+        let turn = Turn {
+            session, input: &input, folder: &self.folder, dir: &self.folder.join(".athen"),
+            url: &self.url, token: &token,
+        };
+        let mut child = harness::hidden(&mut harness.command(&turn)?)
             .current_dir(&self.folder)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().map_err(|e| format!("cannot start {}: {e}", harness.name()))?;
-        let mut stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
+        let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let mut stderr = child.stderr.take().unwrap();
         self.running.lock().unwrap().insert(token.clone(), child);
         let errors = std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            text
+            let mut bytes = vec![];
+            let _ = stderr.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
         });
-        let _ = stdin.write_all(input.as_bytes());
-        drop(stdin);
 
-        let mut error = None;
-        for line in BufReader::new(stdout).lines() {
-            for event in harness.parse(&line?) {
-                let (kind, text) = match event {
-                    Event::Session(id) => {
-                        self.store.set_session(session, &id)?;
-                        continue;
-                    }
-                    Event::Error(e) => {
-                        error = Some(e);
-                        continue;
-                    }
-                    Event::Text(t) => ("text", t),
-                    Event::ToolCall(t) => ("tool_call", t),
-                    Event::ToolResult(t) => ("tool_result", t),
-                };
-                self.store.add_entry(session, kind, &text)?;
-                (self.on_change)();
-            }
-        }
-        let child = self.running.lock().unwrap().remove(&token);
-        let status = child.ok_or("the session was lost")?.wait()?;
+        let finished = harness.talk(&turn, stdin, stdout, &mut |event| {
+            let (kind, text) = match event {
+                Event::Session(id) => return self.store.set_session(session, &id),
+                Event::Text(t) => ("text", t),
+                Event::ToolCall(t) => ("tool_call", t),
+                Event::ToolResult(t) => ("tool_result", t),
+                Event::Refused(t) => ("refused", t),
+            };
+            self.store.add_entry(session, kind, &text)?;
+            (self.on_change)();
+            Ok(())
+        });
+        let status = self.end(&token);
         self.tokens.lock().unwrap().remove(&token);
-        let errors = errors.join().unwrap_or_default();
-        match error {
-            Some(e) => Err(e.into()),
-            None if !status.success() => Err(format!("{} stopped ({status}) {errors}", harness.name()).into()),
-            None => Ok(()),
+        if finished? {
+            return Ok(());
+        }
+        Err(format!("{} stopped ({status}) {}", harness.name(), errors.join().unwrap_or_default()).into())
+    }
+
+    /// Let a program end by itself, or stop it after a few seconds; says how it ended.
+    fn end(&self, token: &str) -> String {
+        let start = Instant::now();
+        loop {
+            let mut running = self.running.lock().unwrap();
+            let Some(child) = running.get_mut(token) else { return "lost".into() };
+            if start.elapsed() > Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                running.remove(token);
+                return status.to_string();
+            }
+            drop(running);
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
 
-/// What an agent receives when it wakes up. The first time, its name and prompt come first.
-fn input(session: &Session, messages: &[Message]) -> String {
+/// What an agent receives when it wakes up. The first time, its name and prompt come first,
+/// and the harness's note if it has one.
+fn input(session: &Session, note: &str, messages: &[Message]) -> String {
     let (agent, channel) = (&session.agent, &session.channel);
     let mut parts = vec![];
     if session.id.is_none() {
         parts.push(format!("You are {}.\n\n{}", agent.slug, agent.prompt));
+        parts.extend((!note.is_empty()).then(|| note.into()));
     }
     for m in messages {
         parts.push(format!("[Message {} in #{channel} from @{} to you, @{}]\n{}", m.id, m.sender, agent.slug, m.text));
@@ -439,8 +451,9 @@ mod tests {
         let mut s = Session { agent, channel: GENERAL.into(), id: None };
         let m = [Message { id: 7, sender: USER.into(), text: "Hi".into(), created_at: String::new() }];
         let message = "[Message 7 in #general from @user to you, @louis]\nHi";
-        assert_eq!(input(&s, &m), format!("You are louis.\n\nBe brief.\n\n{message}"));
+        assert_eq!(input(&s, "", &m), format!("You are louis.\n\nBe brief.\n\n{message}"));
+        assert_eq!(input(&s, "Note.", &m), format!("You are louis.\n\nBe brief.\n\nNote.\n\n{message}"));
         s.id = Some("x".into());
-        assert_eq!(input(&s, &m), message);
+        assert_eq!(input(&s, "Note.", &m), message);
     }
 }

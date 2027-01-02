@@ -11,5 +11,7 @@ Agents that tag each other on a message bus.
 Windows may warn that the program is unknown, because it is not signed: "More info", then
 "Run anyway".
 
-The agents run real Claude Code sessions, in auto mode, in the folder you chose: they use your
-account and can change files. If an agent does not answer, click it: errors are in its session.
+Antigravity and Mistral Vibe agents work too, if `agy` or `vibe-acp` is installed and logged in.
+
+The agents run real sessions, in the safe automatic mode of each program, in the folder you
+chose: they use your account and can change files. If an agent does not answer, click it: errors are in its session.

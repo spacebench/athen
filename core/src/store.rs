@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS session_events ( -- what happens inside each session
   id INTEGER PRIMARY KEY,
   agent TEXT NOT NULL REFERENCES agents(slug),
   channel TEXT NOT NULL,
-  kind TEXT NOT NULL,           -- input, text, tool_call, tool_result, error
+  kind TEXT NOT NULL,           -- input, text, tool_call, tool_result, refused, error
   text TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

@@ -1,22 +1,52 @@
 //! The agent programs a session can run in. To add one, implement `Harness` and list it in
 //! `HARNESSES`.
+use crate::acp::Acp;
 use crate::{Result, Session};
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{ChildStdin, ChildStdout, Command};
 
 pub trait Harness: Send + Sync {
     fn name(&self) -> &'static str;
-    fn models(&self) -> &'static [&'static str];
-    fn efforts(&self) -> &'static [&'static str];
-    /// Whether it can work on this computer; if not, what the user must do.
-    fn check(&self) -> std::result::Result<(), Problem>;
-    /// The command for one turn: it starts the session, or resumes it when `session.id` is set.
-    /// The message is written to its standard input. `dir` is a place for config files; `url`
-    /// and `token` lead to the MCP server.
-    fn command(&self, session: &Session, dir: &Path, url: &str, token: &str) -> Result<Command>;
-    /// What one line of its output says.
-    fn parse(&self, line: &str) -> Vec<Event>;
+    /// What it offers on this computer; or if it cannot work, what the user must do. It can take
+    /// a few seconds.
+    fn check(&self) -> std::result::Result<Choices, Problem>;
+    /// Something its agents must be told at the start of a session.
+    fn note(&self) -> &'static str {
+        ""
+    }
+    /// The program to start for one turn.
+    fn command(&self, turn: &Turn) -> Result<Command>;
+    /// Have the turn with that program: start the session, or resume it when `session.id` is set,
+    /// give it the input, and `emit` what happens until the end. False if it stopped before.
+    fn talk(&self, turn: &Turn, stdin: ChildStdin, stdout: ChildStdout,
+            emit: &mut dyn FnMut(Event) -> Result<()>) -> Result<bool>;
+}
+
+pub struct Turn<'a> {
+    pub session: &'a Session,
+    pub input: &'a str,
+    /// The project folder, where the agent works.
+    pub folder: &'a Path,
+    /// A place for config files.
+    pub dir: &'a Path,
+    /// The MCP server, and the session's token for it.
+    pub url: &'a str,
+    pub token: &'a str,
+}
+
+/// The models and the efforts an agent can have.
+#[derive(Clone, Debug)]
+pub struct Choices {
+    pub models: Vec<Choice>,
+    pub efforts: Vec<Choice>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Choice {
+    pub value: String,
+    pub label: String,
 }
 
 /// Why a harness cannot work on this computer, and the command that repairs it.
@@ -36,10 +66,37 @@ pub enum Event {
     /// The tool's name, a space, and its arguments in JSON. Our own tools are `post` and `query`.
     ToolCall(String),
     ToolResult(String),
-    Error(String),
+    /// Something it asked to do and that Athen refused, as in `ToolCall`.
+    Refused(String),
 }
 
-pub static HARNESSES: &[&dyn Harness] = &[&Claude];
+pub static HARNESSES: &[&dyn Harness] = &[
+    &Claude,
+    &Acp {
+        name: "antigravity",
+        program: &["agy", "acp"],
+        mode: "auto",
+        problem: Problem {
+            title: "Antigravity is not ready",
+            why: "The \"agy\" command is missing, or it is not logged in.",
+            place: "Once it is installed, run this in a terminal and log in:",
+            command: "agy",
+            then: "Then restart Athen.",
+        },
+    },
+    &Acp {
+        name: "vibe",
+        program: &["vibe-acp"],
+        mode: "smart-approve",
+        problem: Problem {
+            title: "Mistral Vibe is not ready",
+            why: "The \"vibe\" command is missing, or it is not logged in.",
+            place: "Once it is installed, run this in a terminal and log in:",
+            command: "vibe",
+            then: "Then restart Athen.",
+        },
+    },
+];
 
 pub fn find(name: &str) -> Option<&'static dyn Harness> {
     HARNESSES.iter().copied().find(|h| h.name() == name)
@@ -61,15 +118,7 @@ impl Harness for Claude {
         "claude"
     }
 
-    fn models(&self) -> &'static [&'static str] {
-        &["sonnet", "opus", "haiku", "fable"]
-    }
-
-    fn efforts(&self) -> &'static [&'static str] {
-        &["low", "medium", "high", "xhigh", "max"]
-    }
-
-    fn check(&self) -> std::result::Result<(), Problem> {
+    fn check(&self) -> std::result::Result<Choices, Problem> {
         let Ok(out) = hidden(Command::new("claude").args(["auth", "status"])).output() else {
             return Err(Problem {
                 title: "The \"claude\" command is missing",
@@ -86,7 +135,13 @@ impl Harness for Claude {
         };
         let status: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
         match status["loggedIn"].as_bool() {
-            Some(true) => Ok(()),
+            Some(true) => {
+                let list = |names: &[&str]| names.iter().map(|n| Choice { value: n.to_string(), label: n.to_string() }).collect();
+                Ok(Choices {
+                    models: list(&["sonnet", "opus", "haiku", "fable"]),
+                    efforts: list(&["low", "medium", "high", "xhigh", "max"]),
+                })
+            }
             Some(false) => Err(Problem {
                 title: "Claude Code is not logged in",
                 why: "The \"claude\" command is installed, but it has no account to work with. It has its own \
@@ -106,9 +161,9 @@ impl Harness for Claude {
         }
     }
 
-    fn command(&self, session: &Session, dir: &Path, url: &str, token: &str) -> Result<Command> {
-        let agent = &session.agent;
-        let config = dir.join(format!("{}.{}.mcp.json", agent.slug, session.channel));
+    fn command(&self, turn: &Turn) -> Result<Command> {
+        let (session, agent, url, token) = (turn.session, &turn.session.agent, turn.url, turn.token);
+        let config = turn.dir.join(format!("{}.{}.mcp.json", agent.slug, session.channel));
         std::fs::write(&config, json!({"mcpServers": {"athen": {
             "type": "http", "url": url, "alwaysLoad": true, "headers": {"Authorization": format!("Bearer {token}")}
         }}}).to_string())?;
@@ -125,24 +180,33 @@ impl Harness for Claude {
         Ok(cmd)
     }
 
-    fn parse(&self, line: &str) -> Vec<Event> {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![] };
-        let blocks = v["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default();
-        match v["type"].as_str() {
-            Some("system") if v["subtype"] == "init" => vec![Event::Session(plain(&v["session_id"]))],
-            Some("assistant") => blocks.iter().filter_map(|b| match b["type"].as_str() {
-                Some("text") => Some(Event::Text(plain(&b["text"]))),
-                Some("tool_use") => Some(Event::ToolCall(format!("{} {}",
-                    plain(&b["name"]).trim_start_matches("mcp__athen__"), b["input"]))),
-                _ => None,
-            }).collect(),
-            Some("user") => blocks.iter().filter(|b| b["type"] == "tool_result")
-                .map(|b| Event::ToolResult(plain(&b["content"]))).collect(),
-            Some("result") if v["is_error"] == true => {
-                let why = if v["result"].is_string() { &v["result"] } else { &v["subtype"] };
-                vec![Event::Error(plain(why))]
+    fn talk(&self, turn: &Turn, mut stdin: ChildStdin, stdout: ChildStdout,
+            emit: &mut dyn FnMut(Event) -> Result<()>) -> Result<bool> {
+        let _ = stdin.write_all(turn.input.as_bytes());
+        drop(stdin);
+        let mut result = None;
+        for line in BufReader::new(stdout).lines() {
+            let Ok(v) = serde_json::from_str::<Value>(&line?) else { continue };
+            let blocks = v["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+            match v["type"].as_str() {
+                Some("system") if v["subtype"] == "init" => emit(Event::Session(plain(&v["session_id"])))?,
+                Some("assistant" | "user") => for b in blocks {
+                    match b["type"].as_str() {
+                        Some("text") if v["type"] == "assistant" => emit(Event::Text(plain(&b["text"])))?,
+                        Some("tool_use") => emit(Event::ToolCall(format!("{} {}",
+                            plain(&b["name"]).trim_start_matches("mcp__athen__"), b["input"])))?,
+                        Some("tool_result") => emit(Event::ToolResult(plain(&b["content"])))?,
+                        _ => {}
+                    }
+                },
+                Some("result") => result = Some(v),
+                _ => {}
             }
-            _ => vec![],
+        }
+        match result {
+            Some(v) if v["is_error"] == true =>
+                Err(plain(if v["result"].is_string() { &v["result"] } else { &v["subtype"] }).into()),
+            result => Ok(result.is_some()),
         }
     }
 }

@@ -46,10 +46,11 @@ fn answer(call: &Value, slug: &str, channel: &str, athen: &Athen) -> Option<Valu
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": [
-            tool("post", "Share a message with the team, in the channel you are working in. The user and the other agents only see what \
-                  you post. Writing @slug wakes that agent up to act on this message: do it only when \
+            tool("post", "Share a message with the team, in the channel you are working in. The user \
+                  and the other agents only see what you post. Writing @slug wakes that agent up to act on this message: do it only when \
                   you need something from it. To speak of an agent, to thank it or to close a \
-                  conversation, write its name without the @.", "text"),
+                  conversation, write its name without the @. When what the user asked is done, stop: \
+                  do not offer more, nor ask for more.", "text"),
             tool("query", &format!("Read anything about the team with a SQL query (read-only). \
                   The database:\n\n{}", athen.store.schema()), "sql"),
         ]}),
