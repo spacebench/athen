@@ -32,6 +32,8 @@ pub struct Session {
     pub channel: String,
     /// The harness's own id for it, once it has started.
     pub id: Option<String>,
+    /// Why it must get its profile again: "compacted", or nothing.
+    pub refresh: String,
 }
 
 pub struct Athen {
@@ -345,9 +347,19 @@ impl Athen {
             String::from_utf8_lossy(&bytes).into_owned()
         });
 
+        let mut started = false;
         let finished = harness.talk(&turn, stdin, stdout, &mut |event| {
             let (kind, text) = match event {
-                Event::Session(id) => return self.store.set_session(session, &id),
+                // Claude can say it again after a compaction: only the first one is the start.
+                Event::Session(id) if !started => {
+                    started = true;
+                    return self.store.set_session(session, &id);
+                }
+                Event::Session(_) => return Ok(()),
+                Event::Compacted(t) => {
+                    self.store.refresh(session, "compacted")?;
+                    ("compacted", t)
+                }
                 Event::Text(t) => ("text", t),
                 Event::ToolCall(t) => ("tool_call", t),
                 Event::ToolResult(t) => ("tool_result", t),
@@ -401,12 +413,15 @@ fn secret(path: &Path) -> Result<String> {
     Ok(secret)
 }
 
-/// What an agent receives when it wakes up. The first time, its name and prompt come first,
-/// and the harness's note if it has one.
+/// What an agent receives when it wakes up. Its profile comes first (its name, its prompt, and the
+/// harness's note if it has one) at the start of the session, and after a compaction.
 fn input(session: &Session, note: &str, messages: &[Message]) -> String {
     let (agent, channel) = (&session.agent, &session.channel);
     let mut parts = vec![];
-    if session.id.is_none() {
+    if session.id.is_none() || !session.refresh.is_empty() {
+        if session.refresh == "compacted" {
+            parts.push("Your context was compacted. Here is your profile again:".into());
+        }
         parts.push(format!("You are {}.\n\n{}", agent.slug, agent.prompt));
         parts.extend((!note.is_empty()).then(|| note.into()));
     }
@@ -533,6 +548,23 @@ mod tests {
     }
 
     #[test]
+    fn a_compacted_session_gets_its_profile_once() {
+        let s = store();
+        let next = || {
+            s.post(GENERAL, GENERAL, USER, "go", &louis()).unwrap();
+            let session = s.claim().unwrap().unwrap().0;
+            s.finish(&session, true).unwrap();
+            session
+        };
+        s.set_session(&next(), "x").unwrap();
+        s.refresh(&next(), "compacted").unwrap();
+        let session = next();
+        assert_eq!((session.id.as_deref(), session.refresh.as_str()), (Some("x"), "compacted"));
+        s.set_session(&session, "x").unwrap();
+        assert_eq!(next().refresh, "");
+    }
+
+    #[test]
     fn agents_can_only_read() {
         let s = store();
         assert_eq!(s.query("SELECT slug FROM agents").unwrap(), "slug\nlouis\nmarie");
@@ -544,7 +576,7 @@ mod tests {
     #[test]
     fn the_first_input_has_the_prompt_and_the_next_ones_do_not() {
         let agent = Agent { slug: "louis".into(), prompt: "Be brief.".into(), ..Agent::default() };
-        let mut s = Session { agent, channel: GENERAL.into(), id: None };
+        let mut s = Session { agent, channel: GENERAL.into(), id: None, refresh: String::new() };
         let mut m = [Message {
             id: 7,
             sender: USER.into(),
@@ -557,6 +589,10 @@ mod tests {
         assert_eq!(input(&s, "Note.", &m), format!("You are louis.\n\nBe brief.\n\nNote.\n\n{message}"));
         s.id = Some("x".into());
         assert_eq!(input(&s, "Note.", &m), message);
+        s.refresh = "compacted".into();
+        let again = "Your context was compacted. Here is your profile again:";
+        assert_eq!(input(&s, "", &m), format!("{again}\n\nYou are louis.\n\nBe brief.\n\n{message}"));
+        s.refresh.clear();
         m[0].origin = "invoices".into();
         assert!(
             input(&s, "", &m).starts_with("[Message 7 in #general from @user, who is in #invoices, to you, @louis]")

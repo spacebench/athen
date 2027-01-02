@@ -96,11 +96,10 @@ impl Harness for Acp {
             }
             None => {
                 let new = link.call("session/new", json!({"cwd": turn.folder, "mcpServers": servers}))?;
-                let id = plain(&new["sessionId"]);
-                emit(Event::Session(id.clone()))?;
-                (id, new)
+                (plain(&new["sessionId"]), new)
             }
         };
+        emit(Event::Session(id.clone()))?;
         link.call("session/set_mode", json!({"sessionId": id, "modeId": self.mode}))?;
         // The model first: the efforts depend on it.
         for (category, value) in [("model", &turn.session.agent.model), ("thought_level", &turn.session.agent.effort)] {
@@ -137,7 +136,7 @@ impl Link {
     }
 
     fn open(&mut self) -> Result<Value> {
-        self.call("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}))
+        self.call("initialize", json!({"protocolVersion": 1, "clientCapabilities": {"session": {"compaction": {}}}}))
     }
 
     fn send(&mut self, message: Value) -> Result<()> {
@@ -205,6 +204,10 @@ impl Log<'_> {
                 match update["sessionUpdate"].as_str() {
                     Some("agent_message_chunk") => self.text += &plain(&update["content"]["text"]),
                     Some("tool_call" | "tool_call_update") => self.tool(update)?,
+                    Some("compaction_update") if update["status"] == "completed" => {
+                        self.flush()?;
+                        (self.emit)(Event::Compacted(String::new()))?;
+                    }
                     _ => {}
                 }
                 Ok(Value::Null)

@@ -653,6 +653,9 @@ fn entry(e: &Entry, unfolded: bool, k: &Kit) -> El {
                 .child(text(name).font(k.ty.small_medium).color(k.c.text_muted))
                 .child(long(e.id, &args, unfolded, k)),
         },
+        "compacted" => {
+            text(format!("Context compacted {}", e.text)).font(k.ty.small_medium).color(k.c.text_faint).px(10.0)
+        }
         "refused" => {
             let (name, args) = e.tool();
             card("Athen said no", k.c.warning.fg)

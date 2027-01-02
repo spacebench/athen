@@ -44,7 +44,7 @@ pub struct Turn<'a> {
 }
 
 pub enum Event {
-    /// The session's id, to resume it next time.
+    /// The session's id, to resume it next time. It comes once the session has its input.
     Session(String),
     Text(String),
     /// The tool's name, a space, and its arguments in JSON. Ours are `post`, `query` and `open_channel`.
@@ -52,6 +52,8 @@ pub enum Event {
     ToolResult(String),
     /// Something it asked to do and that Athen refused, as in `ToolCall`.
     Refused(String),
+    /// The program summarized the session to make room; what it says about it.
+    Compacted(String),
 }
 
 pub static HARNESSES: &[&dyn Harness] = &[
@@ -200,6 +202,10 @@ impl Harness for Claude {
             let blocks = v["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default();
             match v["type"].as_str() {
                 Some("system") if v["subtype"] == "init" => emit(Event::Session(plain(&v["session_id"])))?,
+                Some("system") if v["subtype"] == "compact_boundary" => {
+                    let tokens = |name: &str| v["compact_metadata"][name].to_string();
+                    emit(Event::Compacted(format!("{} → {} tokens", tokens("pre_tokens"), tokens("post_tokens"))))?;
+                }
                 Some("assistant" | "user") => {
                     for b in blocks {
                         match b["type"].as_str() {

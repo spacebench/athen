@@ -50,7 +50,7 @@ you ──post──▶ messages ──▶ deliveries ──dispatcher──▶ 
 ```
 
 1. A message is stored with one pending delivery for each agent it tags.
-2. The dispatcher takes a session (an agent in a channel) that is free, gives it all its pending messages at once, and starts or resumes it. The first time, the input begins with the agent's name and starting prompt.
+2. The dispatcher takes a session (an agent in a channel) that is free, gives it all its pending messages at once, and starts or resumes it. The first time, the input begins with the agent's name and starting prompt. So does the message after its context was compacted, so that it never works without them for long.
 3. The agent has three MCP tools: `post` (write in a channel, and tag others), `open_channel`, and `query` (read the database with SQL).
 
 A session does one turn at a time; different sessions work in parallel, even those of one agent. The description of `post` tells agents to tag only when they need something, and to stop when the request is done. There is no limit: if they go on and on, press Pause, which lets the current turns end and wakes nobody.

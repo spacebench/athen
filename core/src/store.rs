@@ -33,7 +33,10 @@ pub trait Store: Send + Sync {
     fn working(&self) -> Result<Vec<(String, String)>>;
 
     /// Keep the id the harness gave to a session, to resume it.
+    /// It also says that the session has its profile.
     fn set_session(&self, s: &Session, id: &str) -> Result<()>;
+    /// The session must get its profile again with its next message, and why.
+    fn refresh(&self, s: &Session, why: &str) -> Result<()>;
     fn add_entry(&self, s: &Session, kind: &str, text: &str) -> Result<()>;
     fn entries(&self, agent: &str, channel: &str, after: i64) -> Result<Vec<Entry>>;
     /// Forget a session, unless it is working; says whether it was done.
@@ -71,13 +74,14 @@ CREATE TABLE IF NOT EXISTS sessions ( -- each agent has one session per channel
   agent TEXT NOT NULL REFERENCES agents(slug),
   channel TEXT NOT NULL,
   session_id TEXT NOT NULL,
+  refresh TEXT NOT NULL DEFAULT '', -- why it must get its profile again: 'compacted', or nothing
   PRIMARY KEY (agent, channel)
 );
 CREATE TABLE IF NOT EXISTS session_events ( -- what happens inside each session
   id INTEGER PRIMARY KEY,
   agent TEXT NOT NULL REFERENCES agents(slug),
   channel TEXT NOT NULL,
-  kind TEXT NOT NULL,           -- input, text, tool_call, tool_result, refused, error
+  kind TEXT NOT NULL,           -- input, text, tool_call, tool_result, refused, compacted, error
   text TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -89,7 +93,7 @@ BEGIN;
 ALTER TABLE messages ADD COLUMN channel TEXT NOT NULL DEFAULT 'general';
 ALTER TABLE messages DROP COLUMN bus_id;
 ALTER TABLE session_events ADD COLUMN channel TEXT NOT NULL DEFAULT 'general';
-INSERT INTO sessions SELECT slug, 'general', session_id FROM agents WHERE session_id IS NOT NULL;
+INSERT INTO sessions (agent, channel, session_id) SELECT slug, 'general', session_id FROM agents WHERE session_id IS NOT NULL;
 ALTER TABLE agents DROP COLUMN session_id;
 COMMIT;
 ";
@@ -124,6 +128,9 @@ impl Sqlite {
         }
         if db.prepare("SELECT origin FROM messages").is_err() {
             db.execute_batch(FROM_0_2_0)?;
+        }
+        if db.prepare("SELECT refresh FROM sessions").is_err() {
+            db.execute_batch("ALTER TABLE sessions ADD COLUMN refresh TEXT NOT NULL DEFAULT ''")?;
         }
         Ok(Self { path: path.into(), db: Mutex::new(db) })
     }
@@ -239,7 +246,7 @@ impl Store for Sqlite {
         let tx = db.transaction()?;
         let found = tx
             .prepare(&format!(
-                "SELECT slug, harness, model, effort, prompt, d.channel, session_id FROM {ALL} d
+                "SELECT slug, harness, model, effort, prompt, d.channel, session_id, coalesce(refresh, '') FROM {ALL} d
              JOIN agents ON slug = d.agent
              LEFT JOIN sessions s ON s.agent = d.agent AND s.channel = d.channel
              WHERE d.status = 'pending'
@@ -257,6 +264,7 @@ impl Store for Sqlite {
                     },
                     channel: r.get(5)?,
                     id: r.get(6)?,
+                    refresh: r.get(7)?,
                 })
             })?
             .next()
@@ -305,6 +313,12 @@ impl Store for Sqlite {
             "INSERT OR REPLACE INTO sessions (agent, channel, session_id) VALUES (?, ?, ?)",
             [&s.agent.slug, &s.channel, id],
         )?;
+        Ok(())
+    }
+
+    fn refresh(&self, s: &Session, why: &str) -> Result<()> {
+        let key = [why, &s.agent.slug, &s.channel];
+        self.db().execute("UPDATE sessions SET refresh = ? WHERE agent = ? AND channel = ?", key)?;
         Ok(())
     }
 
