@@ -23,15 +23,26 @@ Ready-made programs are in the [releases](https://github.com/spacebench/athen/re
 
 ## On a server
 
-Athen is a server and its clients. When you open a folder in the window, the server is in the same program and ends with it. On another machine, run the server alone:
+On your computer, the program is enough: the server is inside it, and there is nothing to configure. On another machine, run the server alone:
 
 ```bash
 athen serve path/to/a/project/folder
 ```
 
-Then open http://127.0.0.1:4242 in a browser on that machine: it is the same interface as the window. Closing it stops nothing.
+The first time, it shows an API key. Open http://127.0.0.1:4242 in a browser and paste it once: the page is the same interface as the window, and the browser remembers the key until "Disconnect". Closing the page stops nothing.
 
-**There is no login: who can reach this page can make the agents do anything on that machine.** So Athen only listens to its own machine. To use it from elsewhere, put something before it that decides who comes in, such as [Tailscale](https://tailscale.com) (`tailscale serve 4242`), or bring the port to your computer with SSH (`ssh -N -L 4242:127.0.0.1:4242 you@your-server`). Never open it to the internet.
+- Lost the key? `athen key path/to/a/project/folder` makes a new one, and the old one stops working at once.
+- Started as a service, where nobody reads the screen, Athen asks you to make the key first with that command.
+- The server only listens to its own machine. To reach it from elsewhere, put [Tailscale](https://tailscale.com) before it (`tailscale serve 4242`), another HTTPS proxy that keeps the `Host` header, or an SSH tunnel (`ssh -N -L 4242:127.0.0.1:4242 you@your-server`).
+
+## Security
+
+- **The API key** has 256 random bits and is sent in the `Authorization` header. The project only keeps its hash. The window on your computer has its own key, made at each start, kept in memory, and never shown.
+- **Each turn of an agent has its own key**, which says who it is and in which channel, and ends with the turn.
+- **The server** refuses the requests of other web sites and answers one wrong key a second. The window refuses to send a key over a network without encryption. The page can only run its own code and talk to its own server.
+- **The files** in `.athen/` can only be read by your user of the computer, and are kept out of Git.
+
+What Athen does not protect: agents run as you. They have a shell, and can do what your user can on that machine. For real isolation, give Athen its own machine or its own user.
 
 ## Channels opened by agents
 

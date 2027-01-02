@@ -65,7 +65,7 @@ impl Athen {
         let folder = std::path::absolute(folder)?;
         let dir = folder.join(".athen");
         keys::make_private_folder(&dir)?;
-        std::fs::write(dir.join(".gitignore"), "*\n")?; // the sessions are not for Git
+        std::fs::write(dir.join(".gitignore"), "*\n")?; // the sessions and the key are not for Git
         let lock = File::create(dir.join("lock"))?;
         lock.try_lock().map_err(|_| "this project is already open in another window")?;
 
@@ -87,7 +87,7 @@ impl Athen {
             folder,
             wake,
             address: format!("http://{}", server.server_addr()),
-            keys: Keys::default(),
+            keys: Keys::open(&dir)?,
             running: Mutex::default(),
             programs: Mutex::default(),
             version: Mutex::new(1),
@@ -105,6 +105,26 @@ impl Athen {
     /// Where a client connects.
     pub fn address(&self) -> &str {
         &self.address
+    }
+
+    /// The key of the window that is in this program, for as long as it runs.
+    pub fn window_key(&self) -> &str {
+        self.keys.window()
+    }
+
+    pub fn has_api_key(&self) -> bool {
+        self.keys.has_api_key()
+    }
+
+    /// Make a new API key for the project of a folder, whether its server is running or not. The old one
+    /// no longer works, and this one cannot be read again.
+    pub fn new_api_key(folder: &Path) -> Result<String> {
+        let dir = folder.join(".athen");
+        if !folder.is_dir() {
+            return Err(format!("there is no folder {}", folder.display()).into());
+        }
+        keys::make_private_folder(&dir)?;
+        keys::new_api_key(&dir)
     }
 
     fn change(&self) {
@@ -619,49 +639,73 @@ mod tests {
             answer
         };
         let code = |request: String| ask(request)[9..12].to_string();
-        let json = "\r\nContent-Type: application/json";
+        let (user, json) =
+            (format!("\r\nAuthorization: Bearer {}", a.window_key()), "\r\nContent-Type: application/json");
         let agent = format!("\r\nAuthorization: Bearer {}", a.keys.start_turn("louis", GENERAL).unwrap());
         let post = |path: &str, more: &str| code(format!("POST {path} HTTP/1.1{more}"));
 
-        assert_eq!(post("/api/act", json), "400", "this goes through");
+        assert_eq!(post("/api/act", &format!("{user}{json}")), "400", "the right key goes through");
         assert_eq!(post("/mcp", &agent), "202", "so does the key of an agent");
-        assert_eq!(post("/mcp", json), "401", "no agent without its key");
-        assert_eq!(post("/api/act", ""), "415", "a plain form");
-        assert_eq!(post("/api/act", &format!("{json}\r\nOrigin: https://evil.example")), "403", "another site");
-        assert_eq!(post("/api/act", &format!("{json}\r\nOrigin: null")), "403", "a hidden one");
-        assert_eq!(post("/api/act", &format!("{json}\r\nOrigin: http://{host}")), "400", "the page itself");
-        assert_eq!(code("GET /api/look HTTP/1.1".into()), "405");
-        for path in ["/.athen/athen.db", "/../.athen/athen.db", "/%2e%2e/.athen/athen.db", "//etc/passwd"] {
-            assert_eq!(code(format!("GET {path} HTTP/1.1")), "404", "{path}");
+        assert_eq!(post("/api/act", json), "401", "no key");
+        assert_eq!(post("/api/act", &format!("{agent}{json}")), "401", "an agent is not the user");
+        assert_eq!(post("/mcp", &user), "401", "nor the user an agent");
+        assert_eq!(post("/api/act", &user), "415", "a plain form");
+        assert_eq!(post("/api/act", &format!("{user}{json}\r\nOrigin: https://evil.example")), "403", "another site");
+        assert_eq!(post("/api/act", &format!("{user}{json}\r\nOrigin: null")), "403", "a hidden one");
+        assert_eq!(post("/api/act", &format!("{user}{json}\r\nOrigin: http://{host}")), "400", "the page itself");
+        assert_eq!(code(format!("GET /api/look HTTP/1.1{user}")), "405");
+        for path in ["/.athen/api-key", "/../.athen/api-key", "/%2e%2e/.athen/athen.db", "//etc/passwd"] {
+            assert_eq!(code(format!("GET {path} HTTP/1.1{user}")), "404", "{path}");
         }
         let page = ask("GET / HTTP/1.1".into());
         assert!(page.contains("Content-Security-Policy: default-src 'none'") && page.contains("X-Frame-Options: DENY"));
+
+        // Many wrong keys at once: one of them waits, the others are sent away, and the right one never waits.
+        let start = Instant::now();
+        let codes: Vec<_> = std::thread::scope(|s| {
+            let tries: Vec<_> = (0..12)
+                .map(|i| {
+                    let post = &post;
+                    s.spawn(move || post("/api/act", &format!("\r\nAuthorization: Bearer {i}{json}")))
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(100));
+            let right = Instant::now();
+            post("/api/act", &format!("{user}{json}"));
+            assert!(right.elapsed() < Duration::from_millis(500));
+            tries.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(codes.iter().filter(|c| *c == "429").count() >= 10, "{codes:?}");
+        assert!(start.elapsed() >= Duration::from_secs(1));
     }
 
     #[test]
-    fn a_client_looks_and_acts() {
+    fn a_client_looks_and_acts_with_the_key_only() {
         let folder = std::env::temp_dir().join(format!("athen-{}", new_epoch()));
         let a = Athen::open(&folder, 0, &[("index.html", "text/html", b"page")]).unwrap();
         a.set_paused(true);
         a.store.add_agent(&Agent { slug: "louis".into(), ..Agent::default() }).unwrap();
-        let address = a.address.trim_start_matches("http://").to_string();
-        let ask = |path: &str, body: String| {
+        let (address, key) = (a.address.trim_start_matches("http://").to_string(), a.window_key().to_string());
+        let ask = |path: &str, key: &str, body: String| {
             use std::io::{Read, Write};
             let mut stream = std::net::TcpStream::connect(&address).unwrap();
-            write!(stream, "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            write!(stream, "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
             let mut answer = String::new();
             stream.read_to_string(&mut answer).unwrap();
             let (head, body) = answer.split_once("\r\n\r\n").unwrap();
             (head[9..12].to_string(), body.to_string())
         };
-        let look =
-            |l: &Look| serde_json::from_str::<View>(&ask("/api/look", serde_json::to_string(l).unwrap()).1).unwrap();
-        let act =
-            |x: Action| serde_json::from_str::<Answer>(&ask("/api/act", serde_json::to_string(&x).unwrap()).1).unwrap();
+        let look = |l: &Look| {
+            serde_json::from_str::<View>(&ask("/api/look", &key, serde_json::to_string(l).unwrap()).1).unwrap()
+        };
+        let act = |x: Action| {
+            serde_json::from_str::<Answer>(&ask("/api/act", &key, serde_json::to_string(&x).unwrap()).1).unwrap()
+        };
 
-        assert_eq!(ask("/api/act", "{}".into()).0, "400");
-        assert_eq!(ask("/", String::new()), ("200".into(), "page".into()));
-        assert_eq!(ask("/.athen/athen.db", String::new()).0, "404");
+        assert_eq!(ask("/api/act", "wrong", "{}".into()).0, "401");
+        assert_eq!(ask("/api/act", &key, "{}".into()).0, "400");
+        assert_eq!(ask("/", "", String::new()), ("200".into(), "page".into()));
+        assert_eq!(ask("/.athen/api-key", "", String::new()).0, "404");
 
         act(Action::Post { channel: GENERAL.into(), text: "one".into() }).unwrap();
         assert!(act(Action::Post { channel: GENERAL.into(), text: " ".into() }).is_err());
