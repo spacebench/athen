@@ -20,4 +20,6 @@ Security is a priority: read the "Security" part of the README before changing `
 
 Never cut lines inside a Markdown paragraph. `RELEASE.md` is the text of the release page, which shows every line break.
 
+Do not start the GitHub build (`gh workflow run`) to check a change: it uses resources for nothing. It runs by itself for a release, and only then. Between releases, test on this computer.
+
 A release is a pushed tag (`v0.2.0`), made only when the user asks: update `version` in `Cargo.toml` and `RELEASE.md` first.
