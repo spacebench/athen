@@ -21,8 +21,8 @@ use rune::{
     App, AppHandle, AppSpec, Color, Cx, El, PopupMenuRequest, ScrollSpec, TextEdit, Tx, col, el, oklch, row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, Dialog, Field, Kit, Markdown, Menu, Select, SelectAppearance, SelectOption, SelectState,
-    TextArea, TextInput,
+    Button, ButtonVariant, Field, Kit, Markdown, Menu, Select, SelectAppearance, SelectOption, SelectState, TextArea,
+    TextInput,
 };
 use std::collections::HashSet;
 use std::ops::Deref;
@@ -73,13 +73,20 @@ struct Project {
     shown: Option<Shown>,
 }
 
+/// What is in the middle.
+#[derive(PartialEq)]
+enum Page {
+    Channel,
+    /// One of the agents, or none if there is none.
+    Agents(String),
+    Usage,
+    Server,
+}
+
 struct State {
     handle: AppHandle<State>,
     project: Option<Project>,
-    /// The page of the agents is open, on one of them; if not, a channel is.
-    team: Option<String>,
-    /// The page of the tokens is open.
-    usage: bool,
+    page: Page,
     /// The folder that the user wants to open, and that is not trusted yet.
     doubtful: Option<std::path::PathBuf>,
     /// How many messages and entries are asked at most.
@@ -88,8 +95,6 @@ struct State {
     close: Option<Box<dyn Fn()>>,
     /// Why the server does not answer any more.
     lost: Option<String>,
-    /// The panel with the address and the key of the server.
-    server: bool,
     /// Its command was just copied.
     copied: bool,
     /// The long tool entries shown in full.
@@ -213,8 +218,7 @@ impl State {
     }
 
     fn enter(&mut self, channel: String) {
-        self.team = None;
-        self.usage = false;
+        self.page = Page::Channel;
         self.form = None;
         self.heartbeats = None;
         self.parts = [PART; 2];
@@ -233,17 +237,15 @@ impl State {
 
     fn open_team(&mut self) {
         let first = self.shown().and_then(|s| s.agents.first()).map(|a| a.slug.clone());
-        self.team = Some(first.unwrap_or_default());
-        self.usage = false;
+        self.page = Page::Agents(first.unwrap_or_default());
         if self.shown().is_some_and(|s| s.agents.is_empty()) {
             self.new_agent();
         }
     }
 
-    fn open_usage(&mut self) {
-        self.team = None;
+    fn open_page(&mut self, page: Page) {
         self.form = None;
-        self.usage = true;
+        self.page = page;
     }
 
     fn open_heartbeats(&mut self) {
@@ -361,7 +363,7 @@ impl State {
         self.act(Action::AddAgent(agent), |s, answer| match answer {
             Ok(_) => {
                 s.form = None;
-                s.team = Some(slug);
+                s.page = Page::Agents(slug);
             }
             Err(e) => {
                 if let Some(form) = &mut s.form {
@@ -379,26 +381,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut layer = vec![];
     let mut body =
         row().w_full().h_full().fill(k.c.page).child(sidebar(s, snap, k, dark).key("sidebar")).child(edge(k));
-    if s.usage {
-        body = body.child(usage(snap, k, dark).key("usage"));
-    } else if let Some(slug) = &s.team {
-        body = body.child(team(s, snap, slug, k, dark, &mut layer).key("team"));
-    } else {
-        let aside = match (&s.heartbeats, &snap.agent) {
-            (Some(beat), _) => Some(heartbeats(beat, snap, k, dark).key("heartbeats-pane")),
-            (None, Some(slug)) => Some(session(s, snap, slug, k, dark).key("session-pane")),
-            (None, None) => None,
-        };
-        // In a small window, what is on the right takes the place of the channel.
-        body = match aside {
-            Some(aside) if cx.window_width() < ROOM => body.child(aside.grow(1.0)),
-            Some(aside) => body.child(channel(s, snap, k, dark)).child(edge(k)).child(aside.w(400.0)),
-            None => body.child(channel(s, snap, k, dark)),
-        };
-    }
-    if let (true, Some(project)) = (s.server, &s.project) {
-        server_dialog(&project.link, k, &mut layer);
-    }
+    body = match (&s.page, &s.project) {
+        (Page::Usage, _) => body.child(usage(snap, k, dark).key("usage")),
+        (Page::Server, Some(project)) => body.child(server_page(&project.link, k).key("server-page")),
+        (Page::Agents(slug), _) => body.child(team(s, snap, slug, k, dark, &mut layer).key("team")),
+        _ => in_channel(s, snap, cx.window_width() >= ROOM, body, k, dark),
+    };
     if let Some(menu) = &s.menu {
         // Its point is in the window, but it is placed in the root, which is lower when Rune
         // draws the title bar (on GNOME): without this, the menu opens away from the pointer.
@@ -412,6 +400,21 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .build(k, &mut layer);
     }
     rune_kit::root(body, layer)
+}
+
+/// A channel, with what is asked about it on its right.
+fn in_channel(s: &State, snap: &Shown, room: bool, body: El, k: &Kit, dark: bool) -> El {
+    let aside = match (&s.heartbeats, &snap.agent) {
+        (Some(beat), _) => Some(heartbeats(beat, snap, k, dark).key("heartbeats-pane")),
+        (None, Some(slug)) => Some(session(s, snap, slug, k, dark).key("session-pane")),
+        (None, None) => None,
+    };
+    // In a small window, what is on the right takes the place of the channel.
+    match aside {
+        Some(aside) if !room => body.child(aside.grow(1.0)),
+        Some(aside) => body.child(channel(s, snap, k, dark)).child(edge(k)).child(aside.w(400.0)),
+        None => body.child(channel(s, snap, k, dark)),
+    }
 }
 
 /// The first screen: open a folder.
@@ -556,7 +559,7 @@ fn sidebar(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
     let mut channels =
         col().key("channels").w_full().shrink().min_h(0.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false });
     for c in &snap.channels {
-        let (name, on) = (c.clone(), s.team.is_none() && !s.usage && *c == snap.channel);
+        let (name, on) = (c.clone(), s.page == Page::Channel && *c == snap.channel);
         let works = snap.working.iter().any(|(_, w)| w == c);
         channels = channels.child(
             item(format!("channel-{c}"), format!("Channel {c}"), on, k, dark)
@@ -585,19 +588,19 @@ fn sidebar(s: &State, snap: &Shown, k: &Kit, dark: bool) -> El {
         .child(new)
         .child(el().grow(1.0))
         .child(
-            item("open-team".into(), "Agents".into(), s.team.is_some(), k, dark)
+            item("open-team".into(), "Agents".into(), matches!(s.page, Page::Agents(_)), k, dark)
                 .child(line("Agents".into(), Some(count)))
                 .on_press(|s: &mut State| s.open_team()),
         )
         .child(
-            item("open-usage".into(), "Usage".into(), s.usage, k, dark)
+            item("open-usage".into(), "Usage".into(), s.page == Page::Usage, k, dark)
                 .child(line("Usage".into(), None))
-                .on_press(|s: &mut State| s.open_usage()),
+                .on_press(|s: &mut State| s.open_page(Page::Usage)),
         )
         .child(
-            item("server".into(), "Server".into(), false, k, dark)
+            item("server".into(), "Server".into(), s.page == Page::Server, k, dark)
                 .child(line("Server".into(), None))
-                .on_press(|s: &mut State| s.server = true),
+                .on_press(|s: &mut State| s.open_page(Page::Server)),
         )
         .child(
             Button::new(if pause { "Resume the agents" } else { "Pause the agents" })
@@ -629,7 +632,7 @@ fn team(s: &State, snap: &Shown, slug: &str, k: &Kit, dark: bool, layer: &mut Ve
                 .child(text(about).font(k.ty.small).color(k.c.text_muted).truncate())
                 .on_press(move |s: &mut State| {
                     s.form = None;
-                    s.team = Some(name.clone());
+                    s.page = Page::Agents(name.clone());
                 }),
         );
     }
@@ -1158,7 +1161,8 @@ fn heartbeats(beat: &Beat, snap: &Shown, k: &Kit, dark: bool) -> El {
         )
 }
 
-fn server_dialog(link: &Link, k: &Kit, layer: &mut Vec<El>) {
+/// The address and the key of the server, for other programs.
+fn server_page(link: &Link, k: &Kit) -> El {
     let line = |label: &str, value: &str| {
         let copied = value.to_string();
         let value = text(value).font(k.ty.mono).color(k.c.text_base).grow(1.0).truncate();
@@ -1167,23 +1171,18 @@ fn server_dialog(link: &Link, k: &Kit, layer: &mut Vec<El>) {
             row().w_full().gap(12.0).items_center().child(value).child(copy.build(k).key(format!("copy-{label}")));
         Field::new().label(label).control(control).build(k)
     };
-    let note = "Only for another program that wants to use this project. You do not need them here. \
+    let note = "Only for another program that wants to use this project: you do not need them here. \
         They work on this computer, until you close Athen.";
-    Dialog::new("server-panel", "Server")
-        .open(true)
-        .width(520.0)
-        .fit()
-        .body_padded(true)
-        .on_close(|s: &mut State| s.server = false)
-        .child(
-            col()
-                .w_full()
-                .gap(16.0)
-                .child(text(note).font(k.ty.ui).color(k.c.text_muted).w_full().wrap())
-                .child(line("Address", &link.address))
-                .child(line("API key", &link.key)),
-        )
-        .build(k, layer);
+    col().grow(1.0).min_w(0.0).h_full().padding(20.0).child(
+        col()
+            .w_full()
+            .max_w(760.0)
+            .gap(18.0)
+            .child(text("Server").font(rune::TextStyle::new(20.0, 560.0).lh(28.0)).color(k.c.text_base))
+            .child(text(note).font(k.ty.ui).color(k.c.text_muted).w_full().wrap())
+            .child(line("Address", &link.address))
+            .child(line("API key", &link.key)),
+    )
 }
 
 fn agent_form(s: &State, form: &Form, k: &Kit, dark: bool, layer: &mut Vec<El>) -> El {
@@ -1308,13 +1307,11 @@ fn main() {
         let mut state = State {
             handle,
             project: None,
-            team: None,
-            usage: false,
+            page: Page::Channel,
             doubtful: None,
             parts: [PART; 2],
             close: None,
             lost: None,
-            server: false,
             copied: false,
             unfolded: HashSet::new(),
             resetting: None,
